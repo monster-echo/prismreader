@@ -467,6 +467,12 @@ export struct PdfPageView {
     .width(this.box.width)
     .height(this.box.height)
     .clip(true)
+    .onAreaChange((_old: Area, area: Area): void => {
+      // 视图量出真实尺寸后再画一次：首帧 box 为 0 时渲染会返回 null，之后没有别的时机补画
+      if (!this.pm && Number(area.width) > 2 && Number(area.height) > 2) {
+        this.pm = this.render(this.resScale);
+      }
+    })
     .scale({ x: this.zoom, y: this.zoom, centerX: '50%', centerY: '50%' })
     .translate({ x: this.panX, y: this.panY })
     .gesture(
