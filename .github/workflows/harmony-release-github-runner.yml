@@ -153,8 +153,8 @@ jobs:
       - name: Prepare signing materials
         id: signing
         run: |
-          if [ -z "${{ secrets.HARMONY_KEYSTORE_P12 }}" ]; then
-            echo "::warning::未配置 HARMONY_KEYSTORE_P12，跳过签名：本次只验证构建，不上传 Release / AGC"
+          if [ -z "${{ secrets.HARMONY_KEYSTORE_P12 }}" ] || [ -z "${{ secrets.HARMONY_PROFILE_P7B }}" ]; then
+            echo "::warning::签名证书或本应用的 profile 未配齐，跳过签名：本次只验证构建，不上传 Release / AGC"
             echo "enabled=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
