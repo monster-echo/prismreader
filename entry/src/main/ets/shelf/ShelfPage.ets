@@ -240,11 +240,19 @@ export struct ShelfPage {
         this.iconAction($r('sys.symbol.magnifyingglass'), '搜索书籍', (): void => {
           this.searchOpen = true;
         })
-        this.iconAction(this.store.settings.shelfGrid ? $r('sys.symbol.list_bullet') : $r('sys.symbol.square_grid_2x2'),
-          this.store.settings.shelfGrid ? '切换列表' : '切换网格', (): void => {
-            this.store.settings.shelfGrid = !this.store.settings.shelfGrid;
-            this.store.settingsChanged();
-          })
+        Column() {
+          SymbolGlyph(this.store.settings.shelfGrid ? $r('sys.symbol.list_bullet') : $r('sys.symbol.square_grid_2x2'))
+            .fontSize(21)
+            .fontColor([$r('app.color.text_primary')])
+        }
+        .width(44)
+        .height(44)
+        .justifyContent(FlexAlign.Center)
+        .onClick((): void => {
+          this.store.settings.shelfGrid = !this.store.settings.shelfGrid;
+          this.store.settingsChanged();
+        })
+        .accessibilityText(this.store.settings.shelfGrid ? '切换列表' : '切换网格')
         Column() {
           SymbolGlyph($r('sys.symbol.plus'))
             .fontSize(22)
@@ -305,47 +313,53 @@ export struct ShelfPage {
     .width('100%')
   }
 
+  /**
+   * 不把 BookRecord 当 @Builder 参数：V2 的 Builder 参数是值捕获，
+   * 读完回来时卡片会停在旧进度（进度条 0% / 网格 21%）。这里直接读 this.next()。
+   */
   @Builder
-  continueCard(b: BookRecord) {
-    Row({ space: 12 }) {
-      BookCover({ book: b, w: 48, h: 66, radius: 6 })
-      Column({ space: 3 }) {
-        Text('继续阅读')
-          .fontSize(11)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.accent_blue'))
-        Text(b.title)
-          .fontSize(15)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.text_primary'))
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(`${b.chapterTitle || '第 1 章'} · ${formatPercent(b.progress)}`)
-          .fontSize(12)
-          .fontColor($r('app.color.text_muted'))
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Row() {
-          Row()
-            .height(2)
-            .width(`${Math.max(2, Math.round(b.progress * 100))}%`)
-            .backgroundColor($r('app.color.accent_blue'))
+  continueCard() {
+    if (this.next()) {
+      Row({ space: 12 }) {
+        BookCover({ book: this.next() as BookRecord, w: 48, h: 66, radius: 6 })
+        Column({ space: 3 }) {
+          Text('继续阅读')
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.accent_blue'))
+          Text((this.next() as BookRecord).title)
+            .fontSize(15)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.text_primary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(`${(this.next() as BookRecord).chapterTitle || '第 1 章'} · ${formatPercent((this.next() as BookRecord).progress)}`)
+            .fontSize(12)
+            .fontColor($r('app.color.text_muted'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Row() {
+            Row()
+              .height(2)
+              .width(`${Math.max(2, Math.round((this.next() as BookRecord).progress * 100))}%`)
+              .backgroundColor($r('app.color.accent_blue'))
+          }
+          .width('100%')
+          .height(2)
+          .borderRadius(1)
+          .backgroundColor($r('app.color.divider'))
         }
-        .width('100%')
-        .height(2)
-        .borderRadius(1)
-        .backgroundColor($r('app.color.divider'))
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
       }
-      .layoutWeight(1)
-      .alignItems(HorizontalAlign.Start)
+      .width('100%')
+      .padding(16)
+      .borderRadius(12)
+      .backgroundColor($r('app.color.bg_secondary'))
+      .border({ width: 0.8, color: $r('app.color.border_subtle') })
+      .margin({ bottom: 12 })
+      .onClick((): void => this.open(this.next() as BookRecord))
     }
-    .width('100%')
-    .padding(16)
-    .borderRadius(12)
-    .backgroundColor($r('app.color.bg_secondary'))
-    .border({ width: 0.8, color: $r('app.color.border_subtle') })
-    .margin({ bottom: 12 })
-    .onClick((): void => this.open(b))
   }
 
   @Builder
@@ -493,7 +507,7 @@ export struct ShelfPage {
     Scroll() {
       Column() {
         if (this.next()) {
-          this.continueCard(this.next() as BookRecord)
+          this.continueCard()
         }
         Row() {
           Text(this.query.trim() ? `搜索结果 · ${this.visible().length} 本` : '本地书库')
@@ -536,24 +550,29 @@ export struct ShelfPage {
         .width('100%')
         .padding({ top: 24, bottom: 8 })
         if (this.visible().length === 0) {
-          if (this.store.books.length === 0) {
-            EmptyHint({
-              icon: $r('sys.symbol.book_open_fill'), title: '书架还是空的',
-              body: '从本机导入 EPUB / TXT / PDF。',
-              actionLabel: '选择书籍文件', onAction: (): void => {
-                this.importFiles();
-              }
-            })
-          } else {
-            EmptyHint({
-              icon: $r('sys.symbol.magnifyingglass'), title: '没有符合条件的书',
-              body: '换个关键词或筛选条件。',
-              actionLabel: '清除筛选', onAction: (): void => {
-                this.query = '';
-                this.filter = 'all';
+          Column() {
+            if (this.store.books.length === 0) {
+              EmptyHint({
+                icon: $r('sys.symbol.book_open_fill'), title: '书架还是空的',
+                body: '从本机导入 EPUB / TXT / PDF。',
+                actionLabel: '选择书籍文件', onAction: (): void => {
+                  this.importFiles();
+                }
+              })
+            } else {
+              EmptyHint({
+                icon: $r('sys.symbol.magnifyingglass'), title: '没有符合条件的书',
+                body: '换个关键词或筛选条件。',
+                actionLabel: '清除筛选', onAction: (): void => {
+                  this.query = '';
+                  this.filter = 'all';
+                }
+              })
+            }
           }
-            })
-          }
+          .width('100%')
+          .height('100%')
+          .justifyContent(FlexAlign.Center)
         } else if (this.store.settings.shelfGrid) {
           Grid() {
             if (this.store.importing > 0) {
@@ -588,8 +607,10 @@ export struct ShelfPage {
       .width('100%')
       .padding({ left: 16, right: 16 })
       .onAreaChange((_o: Area, n: Area): void => {
-        const w = Number(n.width);
-        if (w > 0 && w !== this.contentW) this.contentW = w;
+        // onAreaChange 给的是含 padding 的边框宽；书架左右各 16，不扣掉会让封面宽出一圈、
+        // 把 Grid 的 columnsGap 挤没（两本书贴在一起）
+        const w = Math.max(0, Number(n.width) - 32);
+        if (w > 0 && Math.abs(w - this.contentW) > 1) this.contentW = w;
       })
     }
     .layoutWeight(1)
@@ -710,9 +731,9 @@ export struct ShelfPage {
     .height('100%')
     .backgroundColor($r('app.color.bg_primary'))
     .bindSheet($$this.groupOpen, this.groupSheet(), {
-      height: 520,
+      detents: [SheetSize.FIT_CONTENT, SheetSize.LARGE],
       showClose: false,
-      dragBar: false,
+      dragBar: true,
       backgroundColor: $r('app.color.bg_elevated'),
       onDisappear: (): void => {
         this.groupBook = null;
