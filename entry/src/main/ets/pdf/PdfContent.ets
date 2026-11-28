@@ -111,6 +111,7 @@ export struct PdfContent {
   private density: number = 1;
   private swiperController: SwiperController = new SwiperController();
   private lastJump: number = -1;
+  private realigned: boolean = false;
   private lastQuery: string = '';
 
   aboutToAppear(): void {
@@ -118,7 +119,7 @@ export struct PdfContent {
     this.source.set(this.pdf.pageCount);
     // 等内容区量好尺寸再定位到上次的页码
     setTimeout((): void => {
-      if (this.lastJump < 0) {
+      if (this.lastJump < 0 && this.viewW > 0) {
         this.jump(this.jumpTo >= 0 ? this.jumpTo : 0);
       }
     }, 60);
@@ -314,7 +315,16 @@ export struct PdfContent {
 
   build() {
     Stack({ alignContent: Alignment.Top }) {
-      if (this.horizontal) {
+      // 视口没量出来之前不建 List：此时每页高度是 0，List 会认为 144 页都装得下而一次性全部构建，
+      // 随后每页再各自渲染，既白页又拖死主线程
+      if (this.viewW <= 0 || this.viewH <= 0) {
+        Column() {
+          LoadingProgress().width(36).height(36).color(this.theme.sub)
+        }
+        .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.Center)
+      } else if (this.horizontal) {
         Swiper(this.swiperController) {
           LazyForEach(this.source, (item: number) => {
             this.page(item)
@@ -367,6 +377,13 @@ export struct PdfContent {
       if (w > 0 && h > 0 && (w !== this.viewW || h !== this.viewH)) {
         this.viewW = w;
         this.viewH = h;
+        if (!this.realigned) {
+          this.realigned = true;
+          // List 建好、页面有真实高度之后再定位，否则 scrollToIndex 落在空白处
+          setTimeout((): void => {
+            this.jump(this.jumpTo >= 0 ? this.jumpTo : 0);
+          }, 0);
+        }
       }
     })
   }
