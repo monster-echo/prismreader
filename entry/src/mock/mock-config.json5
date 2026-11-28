@@ -1,0 +1,5 @@
+{
+  "libprismreader.so": {
+    "source": "src/mock/Libprismreader.mock.ets"
+  }
+}

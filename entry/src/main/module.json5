@@ -1,0 +1,104 @@
+{
+  "module": {
+    "name": "entry",
+    "type": "entry",
+    "description": "$string:module_desc",
+    "mainElement": "EntryAbility",
+    "deviceTypes": [
+      "phone",
+      "tablet",
+      "2in1"
+    ],
+    "deliveryWithInstall": true,
+    "installationFree": false,
+    "pages": "$profile:main_pages",
+    "requestPermissions": [
+      {
+        // 仅华为应用内支付（Pro 买断 / 恢复购买）联网；阅读全程离线
+        "name": "ohos.permission.INTERNET"
+      },
+      {
+        // 把用户在文件选择器里授权的本机书籍 / 文件夹访问权持久化，重启后不用重新选
+        "name": "ohos.permission.FILE_ACCESS_PERSIST"
+      },
+      {
+        // 长按划词时轻振一下，作为选中反馈
+        "name": "ohos.permission.VIBRATE"
+      }
+    ],
+    "abilities": [
+      {
+        "name": "EntryAbility",
+        "srcEntry": "./ets/entryability/EntryAbility.ets",
+        "description": "$string:EntryAbility_desc",
+        "icon": "$media:layered_image",
+        "label": "$string:EntryAbility_label",
+        "startWindowIcon": "$media:startIcon",
+        "startWindowBackground": "$color:start_window_background",
+        "exported": true,
+        "launchType": "singleton",
+        "supportWindowMode": [
+          "fullscreen",
+          "split",
+          "floating"
+        ],
+        "skills": [
+          {
+            "entities": [
+              "entity.system.home"
+            ],
+            "actions": [
+              "ohos.want.action.home"
+            ]
+          },
+          {
+            // 文件管理器「打开方式」：直接用棱镜阅读打开电子书
+            "actions": [
+              "ohos.want.action.viewData"
+            ],
+            "uris": [
+              {
+                "scheme": "file",
+                "type": "application/epub+zip"
+              },
+              {
+                "scheme": "content",
+                "type": "application/epub+zip"
+              },
+              {
+                "scheme": "file",
+                "type": "application/pdf"
+              },
+              {
+                "scheme": "content",
+                "type": "application/pdf"
+              },
+              {
+                "scheme": "file",
+                "type": "text/plain"
+              },
+              {
+                "scheme": "content",
+                "type": "text/plain"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "extensionAbilities": [
+      {
+        "name": "EntryBackupAbility",
+        "srcEntry": "./ets/entrybackupability/EntryBackupAbility.ets",
+        "type": "backup",
+        "exported": false,
+        "metadata": [
+          {
+            "name": "ohos.extension.backup",
+            "resource": "$profile:backup_config"
+          }
+        ]
+      }
+    ]
+  }
+}

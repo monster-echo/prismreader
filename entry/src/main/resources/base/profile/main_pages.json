@@ -1,0 +1,10 @@
+{
+  "src": [
+    "pages/Index",
+    "pages/ReaderPage",
+    "pages/DiagnosticsPage",
+    "pages/ProPage",
+    "pages/FontManagerPage",
+    "pages/LegalPage"
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "name": "entry",
+  "version": "1.0.0",
+  "description": "Prism Reader Entry Module",
+  "main": "",
+  "author": "",
+  "license": "",
+  "dependencies": {
+    "libprismreader.so": "file:./src/main/cpp/types/libprismreader"
+  }
+}
