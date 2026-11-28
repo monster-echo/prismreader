@@ -246,6 +246,9 @@ export struct PdfContent {
     this.hits = map;
     this.hitTotal = list.length;
     this.searching = false;
+    if (list.length === 0) {
+      this.onToast(`没有找到「${q}」`);
+    }
     // 跳到第一个命中页
     if (list.length > 0) {
       this.jump(list[0].page);
@@ -640,11 +643,7 @@ export struct PdfSheets {
           }
           .width('100%')
           .padding({ left: 16, right: 16, top: 6, bottom: 12 })
-          Text('扫描版 PDF 没有文字层，搜不到内容。')
-            .fontSize(12)
-            .fontColor(this.theme.sub)
-            .width('100%')
-            .padding({ left: 16 })
+
         }
         .width('100%')
         .height('100%')
