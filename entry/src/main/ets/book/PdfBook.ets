@@ -167,7 +167,7 @@ export class PdfBook {
       const page = this.doc.getPage(index);
       const matrix: pdfService.PdfMatrix = crop
         ? { x: crop.x, y: crop.y, width: crop.w, height: crop.h, rotate: 0 }
-        : { x: 0, y: 0, width: this.widths[index], height: this.heights[index], rotate: this.rotations[index] };
+        : { x: 0, y: 0, width: this.widths[index], height: this.heights[index], rotate: 0 };
       return page.getAreaPixelMap(matrix, Math.max(1, Math.round(outW)), Math.max(1, Math.round(outH)), false, false);
     } catch (e) {
       hilog.warn(0x0001, TAG, 'render %{public}d failed: %{public}s', index, JSON.stringify(e));
