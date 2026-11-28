@@ -167,11 +167,21 @@ export struct PdfContent {
     let w = Math.round(box.width * this.density * rs);
     let h = Math.round(box.height * this.density * rs);
     const longest = Math.max(w, h);
-    if (longest > MAX_RENDER_PX) {
-      w = Math.round(w * MAX_RENDER_PX / longest);
-      h = Math.round(h * MAX_RENDER_PX / longest);
+    // 超大扫描件（如 300dpi 古籍 PDF）单页解码会卡住系统 PDF 框架：
+    // 降到 1000px 以内先出图，用户双指放大时再按需重画
+    const cap = this.pdf.sizeBytes > 12 * 1024 * 1024 ? 540 : MAX_RENDER_PX;
+    if (longest > cap) {
+      w = Math.round(w * cap / longest);
+      h = Math.round(h * cap / longest);
     }
+    // 视口还没量出来时 box 是 0：此时渲染会缓存一张 1×1 的退化位图，永久变成白页
+    if (w < 8 || h < 8) return null;
+    const started = Date.now();
     const pm = this.pdf.render(page, Math.max(1, w), Math.max(1, h), box.crop);
+    const cost = Date.now() - started;
+    if (cost > 150) {
+      log(`render page ${page} ${w}x${h} took ${cost}ms (file ${Math.round(this.pdf.sizeBytes / 1048576)}MB)`);
+    }
     if (!pm) return null;
     this.bitmaps.set(key, pm);
     this.order.push(key);
@@ -273,6 +283,12 @@ export struct PdfContent {
     if (first !== this.current) {
       this.current = first;
       this.onPage(first);
+    }
+    // 超大扫描件（>12MB）单页解码就要几百毫秒：只画当前页，不预渲染、不做切白边分析，
+    // 否则主线程连续解码 4 页会被系统以 THREAD_BLOCK_6S 杀掉
+    if (this.pdf.sizeBytes > 12 * 1024 * 1024) {
+      this.bitmap(first, 1);
+      return;
     }
     // 邻页预渲染 + 切白边分析
     for (let d = -1; d <= 2; d++) {
@@ -380,6 +396,14 @@ export struct PdfPageView {
 
   aboutToAppear(): void {
     this.pm = this.render(1);
+  }
+
+  /** 首帧时父组件可能还没量出视口（box 为 0）：量出来之后必须重画，否则一直白页。 */
+  @Monitor('box')
+  onBoxChanged(): void {
+    if (this.box.width > 2 && this.box.height > 2) {
+      this.pm = this.render(this.resScale);
+    }
   }
 
   private clampOffset(x: number, y: number): Pos {

@@ -80,7 +80,7 @@ export function parseOpf(xml: string): EpubPackage | null {
     language: firstText(root, 'language'),
     publisher: firstText(root, 'publisher')
   };
-  if (!metadata.title) metadata.title = '未命名';
+  // 标题缺失时保持空串：导入层会回落到文件名（见 BookImporter），不要在这里写死「未命名」
 
   const metaCover = findNodes(root, 'meta').filter((n: XmlNode): boolean => attr(n, 'name') === 'cover');
   const coverId = metaCover.length > 0 ? attr(metaCover[0], 'content') : '';

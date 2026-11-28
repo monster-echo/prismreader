@@ -1,4 +1,5 @@
 import { pdfService } from '@kit.PDFKit';
+import { fileIo as fs } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 
@@ -45,6 +46,8 @@ export interface PdfOpenResult {
  */
 export class PdfBook {
   pageCount: number = 0;
+  /** 源文件字节数：超大扫描件要降低渲染分辨率（见 PdfContent） */
+  sizeBytes: number = 0;
   widths: number[] = [];
   heights: number[] = [];
   rotations: number[] = [];
@@ -71,6 +74,11 @@ export class PdfBook {
         return result;
       }
       const book = new PdfBook(doc, path);
+      try {
+        book.sizeBytes = fs.statSync(path).size;
+      } catch (_e) {
+        book.sizeBytes = 0;
+      }
       result.book = book;
       return result;
     } catch (e) {

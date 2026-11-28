@@ -289,15 +289,23 @@ export class ReaderSession {
     const src = this.source;
     if (!src) return;
     const token = ++this.loadToken;
-    const target = Math.max(0, Math.min(src.sections.length - 1, chapter));
+    let target = Math.max(0, Math.min(src.sections.length - 1, chapter));
+    let targetOffset = offset;
     const cached = this.layouts.get(target);
     if (!cached) {
       this.status = 'loading';
     }
     try {
-      await this.ensureLayout(target);
-      if (token !== this.loadToken) return;
-      this.applyPosition(target, pageForOffset(this.pagesOf(target), offset));
+      // 有些真实书（Gutenberg 的 OCR 版）spine 第一项是 nav / 空白页：顺延到第一个有正文的章节
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await this.ensureLayout(target);
+        if (token !== this.loadToken) return;
+        if (this.pagesOf(target).length > 0) break;
+        if (target + 1 >= src.sections.length) break;
+        target += 1;
+        targetOffset = 0;
+      }
+      this.applyPosition(target, pageForOffset(this.pagesOf(target), targetOffset));
     } catch (e) {
       if (token !== this.loadToken) return;
       this.status = 'error';

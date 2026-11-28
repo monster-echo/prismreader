@@ -407,7 +407,7 @@ export class BookImporter {
         const zipPath = fromFolder ? await BookImporter.cachedSource(ctx, uri, hash, 'epub') : localPath;
         const book = await EpubBook.open(zipPath, BookFiles.epubWorkDir(ctx, hash));
         if (book) {
-          title = book.info.title || title;
+          title = (book.info.title && book.info.title !== '未命名') ? book.info.title : title;
           author = book.info.author || author;
           description = book.info.description || '';
           if (book.coverPath) {
@@ -525,7 +525,7 @@ export class BookImporter {
       let coverPath = '';
       const book = await EpubBook.open(zipPath, BookFiles.epubWorkDir(ctx, AppConstants.GUIDE_BOOK_ID));
       if (book) {
-        title = book.info.title || title;
+        title = (book.info.title && book.info.title !== '未命名') ? book.info.title : title;
         author = book.info.author || author;
         description = book.info.description || '';
         if (book.coverPath) {
