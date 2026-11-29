@@ -41,6 +41,8 @@ env:
   APP_SLUG: prismreader
   # compatibleSdkVersion 6.0.0(20) → 20
   COMPATIBLE_VERSION: '20'
+  # AGC App ID 是公开标识；OAuth 凭证仍从 Actions Secrets 读取。
+  AGC_APP_ID: '6917623111301845643'
 
 jobs:
   # 前置验证（ubuntu ~30s）：不过就不启动 macOS 构建，避免空跑
@@ -152,16 +154,37 @@ jobs:
 
       - name: Prepare signing materials
         id: signing
+        env:
+          KEYSTORE_P12_B64: ${{ secrets.HARMONY_KEYSTORE_P12 }}
+          KEYSTORE_PASSWORD: ${{ secrets.HARMONY_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.HARMONY_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.HARMONY_KEY_PASSWORD }}
+          CERTIFICATE_CER_B64: ${{ secrets.HARMONY_CERTIFICATE_CER }}
+          PROFILE_P7B_B64: ${{ secrets.HARMONY_PROFILE_P7B }}
+          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/harmony-v') }}
         run: |
-          if [ -z "${{ secrets.HARMONY_KEYSTORE_P12 }}" ] || [ -z "${{ secrets.HARMONY_PROFILE_P7B }}" ]; then
-            echo "::warning::签名证书或本应用的 profile 未配齐，跳过签名：本次只验证构建，不上传 Release / AGC"
+          set -euo pipefail
+          missing=()
+          for name in KEYSTORE_P12_B64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD CERTIFICATE_CER_B64 PROFILE_P7B_B64; do
+            if [ -z "${!name:-}" ]; then missing+=("$name"); fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            if [ "$RELEASE_TAG" = "true" ]; then
+              echo "::error::Release tag requires all signing secrets; missing: ${missing[*]}"
+              exit 1
+            fi
+            echo "::warning::签名资料未配齐（缺少：${missing[*]}），仅保留未签名构建产物；Release tag 会直接失败"
             echo "enabled=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          umask 077
+          printf '%s' "$KEYSTORE_P12_B64" | base64 -d > "$RUNNER_TEMP/release.p12"
+          printf '%s' "$CERTIFICATE_CER_B64" | base64 -d > "$RUNNER_TEMP/release.cer"
+          printf '%s' "$PROFILE_P7B_B64" | base64 -d > "$RUNNER_TEMP/release.p7b"
+          for file in "$RUNNER_TEMP/release.p12" "$RUNNER_TEMP/release.cer" "$RUNNER_TEMP/release.p7b"; do
+            test -s "$file" || { echo "::error::Decoded signing file is empty"; exit 1; }
+          done
           echo "enabled=true" >> "$GITHUB_OUTPUT"
-          echo "${{ secrets.HARMONY_KEYSTORE_P12 }}" | base64 -d > /tmp/release.p12
-          echo "${{ secrets.HARMONY_CERTIFICATE_CER }}" | base64 -d > /tmp/release.cer
-          echo "${{ secrets.HARMONY_PROFILE_P7B }}" | base64 -d > /tmp/release.p7b
 
       - name: Build unsigned HAP and APP
         run: |
@@ -195,6 +218,7 @@ jobs:
         env:
           KEYSTORE_PASS: ${{ secrets.HARMONY_KEYSTORE_PASSWORD }}
           KEY_PASS: ${{ secrets.HARMONY_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.HARMONY_KEY_ALIAS }}
         run: |
           set -euo pipefail
           UNSIGNED_APP=$(find build/outputs -name '*-unsigned.app' -type f | head -1)
@@ -206,20 +230,18 @@ jobs:
           echo "Signing: $UNSIGNED_APP"
           java -jar "$HOME/harmony-cli/sdk/default/openharmony/toolchains/lib/hap-sign-tool.jar" sign-app \
             -mode localSign \
-            -keyAlias "${{ secrets.HARMONY_KEY_ALIAS }}" \
+            -keyAlias "$KEY_ALIAS" \
             -keyPwd "$KEY_PASS" \
-            -appCertFile /tmp/release.cer \
-            -profileFile /tmp/release.p7b \
+            -appCertFile "$RUNNER_TEMP/release.cer" \
+            -profileFile "$RUNNER_TEMP/release.p7b" \
             -inFile "$UNSIGNED_APP" \
             -signAlg SHA256withECDSA \
-            -keystoreFile /tmp/release.p12 \
+            -keystoreFile "$RUNNER_TEMP/release.p12" \
             -keystorePwd "$KEYSTORE_PASS" \
             -outFile "/tmp/${APP_SLUG}-${{ steps.version.outputs.version }}.app" \
             -compatibleVersion "$COMPATIBLE_VERSION" \
             -signCode 1
-          rm -f /tmp/release.p12 /tmp/release.cer /tmp/release.p7b
-          cp "/tmp/${APP_SLUG}-${{ steps.version.outputs.version }}.app" \
-            "/tmp/${APP_SLUG}-${{ steps.version.outputs.version }}.zip"
+          rm -f "$RUNNER_TEMP/release.p12" "$RUNNER_TEMP/release.cer" "$RUNNER_TEMP/release.p7b"
 
       - name: Collect artifact
         id: artifact
@@ -247,7 +269,7 @@ jobs:
         if: steps.signing.outputs.enabled == 'true' && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/harmony-v'))
         uses: softprops/action-gh-release@v2
         with:
-          files: /tmp/${{ env.APP_SLUG }}-${{ steps.version.outputs.version }}.zip
+          files: /tmp/${{ env.APP_SLUG }}-${{ steps.version.outputs.version }}.app
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -256,7 +278,7 @@ jobs:
     needs: build-harmony
     # 推 tag 即发布：v* 与 harmony-v* 都会上传到应用市场；手动触发由 skip_publish 控制（默认跳过）。
     # 注意：这里只做「上传 + 编译 + 版本说明」，提交审核仍需在 AGC 控制台点提交。
-    if: needs.build-harmony.outputs.signed == 'true' && (github.event_name == 'push' || !inputs.skip_publish)
+    if: needs.build-harmony.outputs.signed == 'true' && (startsWith(github.ref, 'refs/tags/harmony-v') || (github.event_name == 'workflow_dispatch' && !inputs.skip_publish))
     runs-on: ubuntu-latest
     steps:
       - name: Checkout (whatsnew 需要仓库文件)
@@ -274,27 +296,38 @@ jobs:
       - name: Compute file metadata
         id: file-meta
         run: |
-          APP_FILE=$(ls "/tmp/harmony-publish/${APP_SLUG}-"*.app | sort -V | tail -1)
+          set -euo pipefail
+          APP_FILE=$(find /tmp/harmony-publish -maxdepth 1 -type f -name "${APP_SLUG}-*.app" -print | sort -V | tail -n 1)
+          if [ -z "$APP_FILE" ]; then
+            echo "::error::No signed .app artifact found in /tmp/harmony-publish"
+            find /tmp/harmony-publish -maxdepth 1 -type f -print
+            exit 1
+          fi
           FILE_SIZE=$(stat -c%s "$APP_FILE")
           SHA256=$(sha256sum "$APP_FILE" | cut -d' ' -f1)
           FILE_NAME=$(basename "$APP_FILE")
-          echo "file=$APP_FILE" >> "$GITHUB_OUTPUT"
-          echo "size=$FILE_SIZE" >> "$GITHUB_OUTPUT"
-          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
-          echo "name=$FILE_NAME" >> "$GITHUB_OUTPUT"
+          {
+            echo "file=$APP_FILE"
+            echo "size=$FILE_SIZE"
+            echo "sha256=$SHA256"
+            echo "name=$FILE_NAME"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Get AGConnect Access Token (API Client)
         id: auth
+        env:
+          AGC_CLIENT_ID: ${{ secrets.AGC_CLIENT_ID }}
+          AGC_CLIENT_SECRET: ${{ secrets.AGC_CLIENT_SECRET }}
         run: |
-          if [ -z "${{ secrets.AGC_CLIENT_ID }}" ] || [ -z "${{ secrets.AGC_CLIENT_SECRET }}" ] || [ -z "${{ secrets.AGC_APP_ID }}" ]; then
-            echo "::warning::AGC_CLIENT_ID / AGC_CLIENT_SECRET / AGC_APP_ID 未配置，跳过 AGC 上传（去 AGC 控制台取值后 gh secret set 再重跑）"
-            echo "skipped=true" >> "$GITHUB_OUTPUT"
-            exit 0
+          set -euo pipefail
+          if [ -z "$AGC_CLIENT_ID" ] || [ -z "$AGC_CLIENT_SECRET" ]; then
+            echo "::error::AGC_CLIENT_ID / AGC_CLIENT_SECRET 缺少配置；已启用 AppGallery 发布，拒绝以成功状态跳过上传"
+            exit 1
           fi
-          RESPONSE=$(curl -s -X POST \
+          RESPONSE=$(curl -sS -X POST \
             "https://connect-api.cloud.huawei.com/api/oauth2/v1/token" \
             -H "Content-Type: application/json" \
-            -d "{\"grant_type\":\"client_credentials\",\"client_id\":\"${{ secrets.AGC_CLIENT_ID }}\",\"client_secret\":\"${{ secrets.AGC_CLIENT_SECRET }}\"}")
+            -d "$(jq -n --arg client_id "$AGC_CLIENT_ID" --arg client_secret "$AGC_CLIENT_SECRET" '{grant_type:"client_credentials",client_id:$client_id,client_secret:$client_secret}')")
           TOKEN=$(echo "$RESPONSE" | jq -r '.access_token')
           if [ -z "$TOKEN" ] || [ "$TOKEN" = "null" ]; then
             echo "::error::Failed to get access token: $RESPONSE"
@@ -304,11 +337,10 @@ jobs:
           echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
 
       - name: Get Upload URL
-        if: ${{ steps.auth.outputs.skipped != 'true' }}
         id: upload-url
         run: |
           RESPONSE=$(curl -s -w "\n%{http_code}" -X GET \
-            "https://connect-api.cloud.huawei.com/api/publish/v2/upload-url/for-obs?appId=${{ secrets.AGC_APP_ID }}&fileName=${{ steps.file-meta.outputs.name }}&contentLength=${{ steps.file-meta.outputs.size }}&sha256=${{ steps.file-meta.outputs.sha256 }}&releaseType=1" \
+            "https://connect-api.cloud.huawei.com/api/publish/v2/upload-url/for-obs?appId=${{ env.AGC_APP_ID }}&fileName=${{ steps.file-meta.outputs.name }}&contentLength=${{ steps.file-meta.outputs.size }}&sha256=${{ steps.file-meta.outputs.sha256 }}&releaseType=1" \
             -H "Authorization: Bearer ${{ steps.auth.outputs.token }}" \
             -H "client_id: ${{ secrets.AGC_CLIENT_ID }}")
           HTTP_CODE=$(echo "$RESPONSE" | tail -1)
@@ -329,7 +361,6 @@ jobs:
           echo "$BODY" > /tmp/upload-url-response.json
 
       - name: Upload APP file to AppGallery
-        if: ${{ steps.auth.outputs.skipped != 'true' }}
         id: upload-file
         run: |
           APP_FILE="${{ steps.file-meta.outputs.file }}"
@@ -359,11 +390,10 @@ jobs:
           echo "file_name=${{ steps.file-meta.outputs.name }}" >> "$GITHUB_OUTPUT"
 
       - name: Update App Package Info
-        if: ${{ steps.auth.outputs.skipped != 'true' }}
         id: package-info
         run: |
           RESPONSE=$(curl -s -X PUT \
-            "https://connect-api.cloud.huawei.com/api/publish/v3/app-package-info?appId=${{ secrets.AGC_APP_ID }}" \
+            "https://connect-api.cloud.huawei.com/api/publish/v3/app-package-info?appId=${{ env.AGC_APP_ID }}" \
             -H "Authorization: Bearer ${{ steps.auth.outputs.token }}" \
             -H "client_id: ${{ secrets.AGC_CLIENT_ID }}" \
             -H "Content-Type: application/json" \
@@ -384,15 +414,13 @@ jobs:
           echo "package_id=$PACKAGE_ID" >> "$GITHUB_OUTPUT"
 
       - name: Wait for package parsing
-        if: ${{ steps.auth.outputs.skipped != 'true' }}
         run: sleep 60
 
       - name: Query compile status
-        if: ${{ steps.auth.outputs.skipped != 'true' }}
         run: |
           for i in $(seq 1 20); do
             RESPONSE=$(curl -s -X GET \
-              "https://connect-api.cloud.huawei.com/api/publish/v3/package/compile/status?appId=${{ secrets.AGC_APP_ID }}&pkgIds=${{ steps.package-info.outputs.package_id }}" \
+              "https://connect-api.cloud.huawei.com/api/publish/v3/package/compile/status?appId=${{ env.AGC_APP_ID }}&pkgIds=${{ steps.package-info.outputs.package_id }}" \
               -H "Authorization: Bearer ${{ steps.auth.outputs.token }}" \
               -H "client_id: ${{ secrets.AGC_CLIENT_ID }}")
             RET=$(echo "$RESPONSE" | jq -r '.ret.code // "unknown"')
@@ -418,7 +446,6 @@ jobs:
       # 版本更新说明（whatsnew）：读仓库 whatsnew/<lang>.txt，经 v3 app-language-info
       # 的 newFeatures 写入 AGC 草稿（≤500 字）。失败不阻断发版（可去控制台手填）。
       - name: Set release notes (whatsnew)
-        if: ${{ steps.auth.outputs.skipped != 'true' }}
         run: |
           set +e
           shopt -s nullglob
@@ -436,7 +463,7 @@ jobs:
               echo "::warning::$LANG_FILE 超过 500 字，已截断"
             fi
             RESPONSE=$(curl -s -X PUT \
-              "https://connect-api.cloud.huawei.com/api/publish/v3/app-language-info?appId=${{ secrets.AGC_APP_ID }}" \
+              "https://connect-api.cloud.huawei.com/api/publish/v3/app-language-info?appId=${{ env.AGC_APP_ID }}" \
               -H "Authorization: Bearer ${{ steps.auth.outputs.token }}" \
               -H "client_id: ${{ secrets.AGC_CLIENT_ID }}" \
               -H "Content-Type: application/json" \
