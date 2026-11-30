@@ -52,7 +52,7 @@ interface OrderView {
 }
 
 const TAG = 'PrismReaderIap';
-const UNSUPPORTED_MSG = '当前设备不支持应用内购买';
+const UNSUPPORTED_MSG = '暂不可用';
 
 /** queryPurchases 分页上限：个人账号的买断订单远小于 5×100 条。 */
 const MAX_QUERY_PAGES = 5;
@@ -131,7 +131,6 @@ export class IapService {
         productType: iap.ProductType.NONCONSUMABLE
       };
       const result = await iap.createPurchase(context, param);
-      hilog.info(0x0001, TAG, 'purchase raw data=%{public}s', result.purchaseData || '');
       const payload = IapService.decodeJwsOrder(result.purchaseData);
       if (!payload || !payload.purchaseToken || !payload.purchaseOrderId) {
         hilog.error(0x0001, TAG, 'purchase: empty/unparsable payload');
@@ -142,8 +141,6 @@ export class IapService {
         return { success: false, message: '支付未完成或已撤销' };
       }
       await IapService.finishOrder(context, payload.purchaseToken, payload.purchaseOrderId);
-      hilog.info(0x0001, TAG, 'purchase ok product=%{public}s order=%{public}s',
-        payload.productId || AppConstants.IAP_PRO, payload.purchaseOrderId);
       return { success: true, message: '已解锁棱镜阅读 Pro' };
     } catch (e) {
       hilog.error(0x0001, TAG, 'purchase failed err=%{public}s', IapService.errText(e));
