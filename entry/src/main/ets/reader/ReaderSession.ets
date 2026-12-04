@@ -1,10 +1,12 @@
+import { Colors } from '../common/Colors';
 import { image } from '@kit.ImageKit';
 import { text } from '@kit.ArkGraphics2D';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { ImageBlock, SectionContent, TocEntry, excerptAt } from '../book/Blocks';
 import { AnnotationColor, AnnotationRecord, BookRecord, CustomFont, ReadingLocator, SearchHit } from '../book/Model';
-import { LaidBlockLike, PageModel, locateProgress, overallProgress, pageForOffset, paginate } from '../book/Paginator';
+import { LaidBlockLike, PageItem, PageModel, locateProgress, overallProgress, pageForOffset, paginate } from '../book/Paginator';
 import { searchInText } from '../book/TextSearch';
+import { convertSection, convertToc, convertVariant, VariantDict } from '../book/Variant';
 import { TextBookSource } from '../book/BookSource';
 import { EpubBook } from '../book/EpubBook';
 import { ReaderTheme } from '../common/Types';
@@ -21,7 +23,7 @@ const MAX_LAYOUTS = 4;
 const MAX_BITMAPS = 6;
 const MAX_SEARCH_HITS = 500;
 
-/** 页面内容区的物理像素尺寸。width / height 不含页边距；位图尺寸 = 内容区 + 四周页边距。 */
+/** 页面内容区的物理像素尺寸。width / height 不含页边距；位图尺寸 = 内容区 + 四周页边距 + 页脚区。 */
 export interface ViewportPx {
   width: number;
   height: number;
@@ -29,6 +31,12 @@ export interface ViewportPx {
   marginH: number;
   /** 正文上下各留的边距（px）；上下滚动模式为 0，页与页无缝衔接 */
   marginV: number;
+  /** 页脚区高度（px，印在书页底部随翻页一起动）；滚动模式为 0 */
+  footerH?: number;
+  /** 页脚字号（px） */
+  footerFontPx?: number;
+  /** 当前是否双页对开（用于右页页码右对齐） */
+  twoPage?: boolean;
 }
 
 export interface PageRef {
@@ -65,13 +73,19 @@ export class ReaderSession {
   @Trace searching: boolean = false;
   @Trace searchDone: boolean = false;
   @Trace hint: string = '';
+  /** 正在朗读的句子（章内偏移）；-1 表示没有 */
+  @Trace speakingChapter: number = -1;
+  @Trace speakingStart: number = -1;
+  @Trace speakingEnd: number = -1;
 
   private book: BookRecord | null = null;
   private source: TextBookSource | null = null;
   private store: AppStore | null = null;
   private typesetter: Typesetter = new Typesetter();
+  /** 繁简转换：null = 原文 */
+  private variant: VariantDict | null = null;
   private typo: Typography = {
-    fontPx: 63, lineScale: 1.7, paraGapPx: 28, indent: true, justify: true, fontFamily: '', ink: '#1A1D24', sub: '#525B6B'
+    fontPx: 63, lineScale: 1.7, paraGapPx: 28, indent: true, justify: true, fontFamily: '', ink: Colors.inkDeep, sub: Colors.slate450
   };
   @Trace theme: ReaderTheme = ReaderThemes.ALL[1];
   private viewport: ViewportPx = { width: 1080, height: 1660, marginH: 62, marginV: 44 };
@@ -130,6 +144,11 @@ export class ReaderSession {
   }
 
   /** 由阅读页根据设置换算出排版参数（px）。 */
+  /** 切换繁简表：调用方负责在之后 refresh() 重排。 */
+  setVariant(dict: VariantDict | null): void {
+    this.variant = dict;
+  }
+
   applyTypography(typo: Typography, fontFamilyId: string, fonts: CustomFont[]): void {
     this.typo = typo;
     if (FontManager.isCustom(fontFamilyId)) {
@@ -178,7 +197,8 @@ export class ReaderSession {
     if (!src) {
       throw new Error('book not attached');
     }
-    const section: SectionContent = await src.loadSection(chapter);
+    const loaded: SectionContent = await src.loadSection(chapter);
+    const section: SectionContent = convertSection(loaded, this.variant);
     const layout: ChapterLayout = await this.typesetter.layout(section, this.typo, this.contentWidth(),
       this.pageHeight(), src.anchorsOf(chapter));
     const laid: LaidBlockLike[] = [];
@@ -198,14 +218,28 @@ export class ReaderSession {
     }
     const pages = paginate(laid, { pageHeight: this.pageHeight(), continuous: this.continuous });
     this.pages.set(chapter, pages);
-    // 这一章的图片先在后台解码，解好后重画含图的页面
-    for (let i = 0; i < layout.blocks.length; i++) {
-      const b = layout.blocks[i];
-      if (b.kind === 'image') {
-        this.warmImage((b.block as ImageBlock).src);
+    // 只解码当前页 / 下一页的图片：整章预解码会把整本扫描件的图都塞进内存
+    this.warmPageImages(chapter, this.chapterIndex === chapter ? this.pageIndex : 0);
+    return layout;
+  }
+
+  /** 只预热当前页和下一页的图片，控制扫描件内存。 */
+  private warmPageImages(chapter: number, page: number): void {
+    const layout = this.layouts.get(chapter);
+    const pages = this.pagesOf(chapter);
+    if (!layout || pages.length === 0) return;
+    const first = Math.max(0, Math.min(pages.length - 1, page));
+    const last = Math.min(pages.length - 1, first + 1);
+    for (let p = first; p <= last; p++) {
+      const items = pages[p].items;
+      for (let i = 0; i < items.length; i++) {
+        const item: PageItem = items[i];
+        const b = layout.blocks[item.blockIndex];
+        if (b && b.kind === 'image') {
+          this.warmImage((b.block as ImageBlock).src);
+        }
       }
     }
-    return layout;
   }
 
   private trimLayouts(): void {
@@ -235,11 +269,8 @@ export class ReaderSession {
   }
 
   private dropBitmap(key: string): void {
-    const pm = this.bitmaps.get(key);
-    // 滚动模式下列表项可能还显示着这张图，不能主动 release；交给 GC 回收
-    if (pm && !this.continuous) {
-      pm.release().catch((): void => {});
-    }
+    // 位图可能仍被当前 Image 持有；主动 release 会造成 use-after-free，
+    // 这里只从缓存表移除，交给 GC 回收。
     this.bitmaps.delete(key);
     const at = this.bitmapOrder.indexOf(key);
     if (at >= 0) this.bitmapOrder.splice(at, 1);
@@ -248,9 +279,13 @@ export class ReaderSession {
   private async warmImage(src: string): Promise<void> {
     if (this.images.has(src)) return;
     const src2 = this.source;
-    if (!(src2 instanceof EpubBook)) return;
+    if (!src2 || !src2.imagePath) {
+      hilog.warn(0x0001, TAG, 'image source unavailable %{public}s', src);
+      return;
+    }
     try {
-      const path = (src2 as EpubBook).imagePath(src);
+      const path = src2.imagePath(src);
+      if (!path) return;
       const source = image.createImageSource(path);
       const info = await source.getImageInfo();
       const maxW = 1600;
@@ -261,7 +296,7 @@ export class ReaderSession {
       const pm = await source.createPixelMap(opts);
       this.images.set(src, pm);
       this.imageOrder.push(src);
-      while (this.imageOrder.length > 16) {
+      while (this.imageOrder.length > 12) {
         const old = this.imageOrder.shift() as string;
         const oldPm = this.images.get(old);
         if (oldPm) {
@@ -334,6 +369,7 @@ export class ReaderSession {
     }
     this.status = 'ready';
     this.refreshKey();
+    this.warmPageImages(chapter, this.pageIndex);
     this.prefetch();
   }
 
@@ -353,6 +389,7 @@ export class ReaderSession {
       this.progress = overallProgress(src.weights, this.chapterIndex, pages[page].startOffset / Math.max(1, layout.text.length));
     }
     this.pageKey = `${this.chapterIndex}:${this.pageIndex}:${this.version}`;
+    this.warmPageImages(this.chapterIndex, page);
   }
 
   private pagesOf(chapter: number): PageModel[] {
@@ -421,8 +458,9 @@ export class ReaderSession {
     }
     while (page >= this.pagesOf(chapter).length) {
       if (chapter >= src.sections.length - 1) return false;
-      page -= this.pagesOf(chapter).length;
       chapter++;
+      // 跨章统一从新章第一页开始，避免双页步长吃掉新章首页
+      page = 0;
       if (this.pagesOf(chapter).length === 0) {
         this.status = 'loading';
         try {
@@ -435,7 +473,10 @@ export class ReaderSession {
         }
         if (token !== this.loadToken) return false;
       }
-      if (this.pagesOf(chapter).length === 0) return false;
+      // 封面 / 目录后的空白分节没有正文，继续往后找第一段可读内容
+      if (this.pagesOf(chapter).length === 0) {
+        continue;
+      }
     }
     this.applyPosition(chapter, page);
     return true;
@@ -479,19 +520,36 @@ export class ReaderSession {
     return this.viewport;
   }
 
-  /** 取某一页的位图：有缓存直接给，没有就现画（已排版的章几毫秒）。 */
-  bitmap(ref: PageRef): image.PixelMap | null {
-    const key = `${ref.chapter}:${ref.page}:${this.version}`;
+  /** 取某一页的位图：有缓存直接给，没有就现画（已排版的章几毫秒）。slot 指定双页槽位以固定页脚在外侧。 */
+  bitmap(ref: PageRef, slot: string = 'left'): image.PixelMap | null {
+    const isRightSlot = this.viewport.twoPage === true && slot === 'right';
+    const slotKey = isRightSlot ? 'r' : 'l';
+    const key = `${ref.chapter}:${ref.page}:${slotKey}:${this.version}`;
     const hit = this.bitmaps.get(key);
     if (hit) return hit;
     const layout = this.layouts.get(ref.chapter);
     const pages = this.pagesOf(ref.chapter);
     if (!layout || ref.page < 0 || ref.page >= pages.length) return null;
     const mv = this.viewport.marginV;
+    const footerH = this.viewport.footerH ?? 0;
+    const footerFontPx = this.viewport.footerFontPx ?? 0;
+    let footerText = '';
+    if (footerH > 0) {
+      const src = this.source;
+      if (isRightSlot) {
+        footerText = `${ref.page + 1} / ${pages.length}`;
+      } else {
+        const ratio = pages[ref.page].startOffset / Math.max(1, layout.text.length);
+        const pctVal = src ? overallProgress(src.weights, ref.chapter, ratio) : (ref.page / Math.max(1, pages.length));
+        const pct = `${(pctVal * 100).toFixed(1)}%`;
+        footerText = this.chapterCount > 1 ? `第 ${ref.chapter + 1} 章 · ${pct}` : pct;
+      }
+    }
     const pm = PageRenderer.render(layout, pages[ref.page], this.viewport.width + 2 * this.viewport.marginH,
-      this.viewport.height + 2 * mv, this.viewport.marginH, mv, this.theme.paper, this.theme.line,
+      this.viewport.height + 2 * mv + footerH, this.viewport.marginH, mv, this.theme.paper, this.theme.line,
       this.marksFor(ref.chapter),
-      (src: string): image.PixelMap | null => this.resolveImage(src));
+      (src: string): image.PixelMap | null => this.resolveImage(src),
+      footerText, footerH, this.theme.sub, footerFontPx, isRightSlot);
     this.bitmaps.set(key, pm);
     this.bitmapOrder.push(key);
     while (this.bitmapOrder.length > MAX_BITMAPS) {
@@ -503,11 +561,13 @@ export class ReaderSession {
   }
 
   private prefetch(): void {
-    const around: number[] = [-1, 1, -2, 2];
+    const around: number[] = this.viewport.twoPage ? [1, 2, 3, -2, -1] : [-1, 1, -2, 2];
     for (let i = 0; i < around.length; i++) {
-      const ref = this.relativeRef(around[i]);
+      const delta = around[i];
+      const ref = this.relativeRef(delta);
       if (ref) {
-        this.bitmap(ref);
+        const slot = this.viewport.twoPage && ((delta & 1) === 1) ? 'right' : 'left';
+        this.bitmap(ref, slot);
       }
     }
     // 相邻章提前排版，跨章翻页就不用等
@@ -529,6 +589,30 @@ export class ReaderSession {
     return this.store.annotationsFor(this.book.id);
   }
 
+  /** 朗读高亮：单独的浅色块，和用户划线叠在一起也能分清。 */
+  setSpeaking(chapter: number, start: number, end: number): void {
+    if (this.speakingChapter === chapter && this.speakingStart === start && this.speakingEnd === end) return;
+    const prev = this.speakingChapter;
+    this.speakingChapter = chapter;
+    this.speakingStart = start;
+    this.speakingEnd = end;
+    if (prev >= 0 && prev !== chapter) this.evictChapterBitmaps(prev);
+    this.evictChapterBitmaps(chapter);
+    this.version++;
+    this.refreshKey();
+  }
+
+  clearSpeaking(): void {
+    if (this.speakingChapter < 0) return;
+    const prev = this.speakingChapter;
+    this.speakingChapter = -1;
+    this.speakingStart = -1;
+    this.speakingEnd = -1;
+    this.evictChapterBitmaps(prev);
+    this.version++;
+    this.refreshKey();
+  }
+
   marksFor(chapter: number): MarkSpec[] {
     const out: MarkSpec[] = [];
     const list = this.annotations();
@@ -542,6 +626,14 @@ export class ReaderSession {
         alpha: this.theme.dark ? 0x4D : 0x78
       };
       out.push(mark);
+    }
+    if (chapter === this.speakingChapter && this.speakingEnd > this.speakingStart) {
+      out.push({
+        start: this.speakingStart,
+        end: this.speakingEnd,
+        color: Colors.blueMuted,
+        alpha: this.theme.dark ? 0x33 : 0x2A
+      });
     }
     return out;
   }
@@ -579,7 +671,7 @@ export class ReaderSession {
 
   /** 目录（已对应章节序号）。 */
   toc(): TocEntry[] {
-    return this.source ? this.source.toc : [];
+    return this.source ? convertToc(this.source.toc, this.variant) : [];
   }
 
   sectionTitle(chapter: number): string {
@@ -693,7 +785,7 @@ export class ReaderSession {
 
   async search(query: string): Promise<void> {
     const src = this.source;
-    const q = (query || '').trim();
+    const q = convertVariant((query || '').trim(), this.variant);
     this.searchHits = [];
     this.searchDone = false;
     if (!src || !q) {

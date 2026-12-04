@@ -18,9 +18,12 @@ import {
   formatDate
 } from '../book/Model';
 import { BackupBundle, BackupData, buildBackup, mergeBackup, parseBackup, previewBackup } from '../book/BackupFormat';
+import { cleanSubjects } from '../book/Subjects';
+import { ReadingCard } from './ReadingCard';
 import { ReadStatRow, ReaderDatabase } from './ReaderDatabase';
 import { IapService } from './IapService';
 import { LocalAccess } from './LocalAccess';
+import { ProLicense } from './ProLicense';
 import { BookImporter, ImportSink } from './BookImporter';
 
 const TAG = 'PrismStore';
@@ -77,34 +80,35 @@ export class AppStore implements ImportSink {
   @Trace windowHeightVp: number = 780;
   @Trace statusBarVp: number = 0;
   @Trace navBarVp: number = 0;
+  /** Pro 权益：来自 IAP 购买记录，不随阅读设置一起读写 */
+  @Trace proActive: boolean = false;
 
   get isPro(): boolean {
-    return this.settings.proTier === 'pro';
+    return this.proActive;
   }
 
   getContext(): common.UIAbilityContext | null {
     return this.context;
   }
 
+  /** 订阅模块复用同一个 RDB；FeedStore 通过它读写 feed / feed_item。 */
+  get database(): ReaderDatabase {
+    return this.db;
+  }
+
   async init(context: common.UIAbilityContext): Promise<void> {
     this.context = context;
+    ProLicense.init(context);
+    this.proActive = ProLicense.isPro();
     await this.db.init(context);
     this.settings = ReaderSettings.fromJson(await this.db.getSetting('settings'));
     this.readStats = (await this.db.listReadStats()).map((row: ReadStatRow): ReadStatDay => {
       const d: ReadStatDay = { day: row.day, ms: row.ms };
       return d;
     });
-    if (this.settings.privacyAccepted) {
-      await this.bootstrap();
-    }
-    this.initialized = true;
-  }
-
-  async acceptPrivacyPolicy(): Promise<void> {
-    this.settings.privacyAccepted = true;
-    await this.persistSettings();
+    // 隐私声明由平台隐私托管在应用启动前完成，这里直接加载书架。
     await this.bootstrap();
-    await this.consumePendingFile();
+    this.initialized = true;
   }
 
   private async bootstrap(): Promise<void> {
@@ -148,8 +152,12 @@ export class AppStore implements ImportSink {
   }
 
   async setProActive(active: boolean): Promise<void> {
-    this.settings.proTier = active ? 'pro' : 'free';
-    await this.persistSettings();
+    if (active) {
+      ProLicense.grant(AppConstants.IAP_PRO);
+    } else {
+      ProLicense.revoke();
+    }
+    this.proActive = ProLicense.isPro();
   }
 
   async setThemeMode(mode: 'light' | 'dark' | 'system'): Promise<void> {
@@ -249,6 +257,18 @@ export class AppStore implements ImportSink {
     await this.db.upsertBook(next);
   }
 
+  /** 手动改书名 / 作者 / 内容分类；分类是书架筛选的主入口。 */
+  async updateBookMeta(id: string, title: string, author: string, subjects: string[]): Promise<void> {
+    const book = this.findBook(id);
+    if (!book) return;
+    const next = cloneBook(book);
+    next.title = title.trim() || book.title;
+    next.author = author.trim();
+    next.subjects = cleanSubjects(subjects);
+    this.replaceBook(next);
+    await this.db.upsertBook(next);
+  }
+
   async setBookGroups(id: string, groupIds: string[]): Promise<void> {
     const book = this.findBook(id);
     if (!book) return;
@@ -321,6 +341,11 @@ export class AppStore implements ImportSink {
     this.replaceBook(next);
     this.dirtyProgress.set(bookId, next);
     this.scheduleProgressFlush();
+    try {
+      ReadingCard.publish(this.context as common.Context, next, chapterTitle, next.progress);
+    } catch (_e) {
+      // 卡片刷新失败不影响阅读
+    }
   }
 
   private scheduleProgressFlush(): void {
@@ -463,11 +488,10 @@ export class AppStore implements ImportSink {
 
   /**
    * 处理「打开方式」送进来的书：导入后由 Index 监听 openRequest 跳阅读页。
-   * 隐私同意之前只暂存不读文件。
    */
   async consumePendingFile(): Promise<void> {
     const uri = this.pendingOpenUri;
-    if (!uri || !this.context || !this.settings.privacyAccepted) return;
+    if (!uri || !this.context) return;
     this.pendingOpenUri = '';
     const target = await BookImporter.importAndLocate(this.context, this, uri);
     if (target) {

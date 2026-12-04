@@ -132,8 +132,11 @@ class Converter {
   private rowText: string[][] = [];
   private pendingAnchors: string[] = [];
 
-  constructor(baseDir: string) {
+  private allowRemote: boolean;
+
+  constructor(baseDir: string, allowRemote: boolean = false) {
     this.baseDir = baseDir;
+    this.allowRemote = allowRemote;
   }
 
   private isSpace(ch: string): boolean {
@@ -318,9 +321,16 @@ class Converter {
   }
 
   private addImage(node: XmlNode): void {
-    const src = attr(node, 'src') || attr(node, 'href');
-    if (!src || !IMAGE_EXT_RE.test(src)) return;
-    const resolved = resolveHref(this.baseDir, src);
+    const src = attr(node, 'src') || attr(node, 'data-src') || attr(node, 'data-original');
+    if (!src) return;
+    let resolved = '';
+    if (this.allowRemote && /^https?:\/\//i.test(src)) {
+      // 订阅文章：图片是远程绝对地址，下载后由阅读会话按本地路径解码
+      resolved = src;
+    } else {
+      if (!IMAGE_EXT_RE.test(src)) return;
+      resolved = resolveHref(this.baseDir, src);
+    }
     if (!resolved) return;
     this.flush();
     const block: ImageBlock = {
@@ -387,6 +397,9 @@ class Converter {
     }
     if (name === 'img' || name === 'image') {
       this.addImage(node);
+      // 有些转换工具写成 <img ...></img>，解析器会把后续正文挂到 img 下；
+      // 图片本身已经入块，这里再走一遍子节点，避免整章从第一张图后消失。
+      if (node.children.length > 0) this.walk(node);
       return;
     }
     if (name === 'hr') {
@@ -558,9 +571,9 @@ class Converter {
 }
 
 /** XHTML 源码 → 内容块。baseDir 是该文件相对书籍根目录的目录（如 "OEBPS/text"）。 */
-export function htmlToBlocks(src: string, baseDir: string): HtmlConvertResult {
+export function htmlToBlocks(src: string, baseDir: string, allowRemoteImages: boolean = false): HtmlConvertResult {
   const body = parseHtml(src);
-  const conv = new Converter(baseDir);
+  const conv = new Converter(baseDir, allowRemoteImages);
   conv.walk(body);
   return conv.result();
 }

@@ -1,10 +1,26 @@
+import { Colors } from '../common/Colors';
 import { promptAction } from '@kit.ArkUI';
 import { BookRecord, ShelfGroup, formatPercent } from '../book/Model';
-import { GROUP_FILTER_PREFIX, continueCandidate, filterBooks, searchBooks, sortBooks } from '../book/ShelfLogic';
+import {
+  GROUP_FILTER_PREFIX,
+  SUBJECT_FILTER_PREFIX,
+  SubjectCount,
+  UNCATEGORIZED_FILTER,
+  continueCandidate,
+  filterBooks,
+  formatLabel,
+  searchBooks,
+  sortBooks,
+  subjectCounts,
+  uncategorizedCount
+} from '../book/ShelfLogic';
+import { cleanSubjects } from '../book/Subjects';
+import { TtsController } from '../services/TtsController';
 import { Layout } from '../common/Layout';
 import { AppConstants } from '../common/Constants';
 import { AppStore } from '../services/AppStore';
 import { BookCover, EmptyHint, bookSubtitle } from '../components/AppWidgets';
+import { FeedsView } from '../feeds/FeedsView';
 
 /**
  * 书架首页。
@@ -15,18 +31,26 @@ import { BookCover, EmptyHint, bookSubtitle } from '../components/AppWidgets';
 @ComponentV2
 export struct ShelfPage {
   @Param onOpenBook: (bookId: string) => void = (bookId: string): void => {};
+  @Param onOpenArticle: (id: string) => void = (id: string): void => {};
   @Param onToast: (msg: string) => void = (msg: string): void => {};
 
   @Local store: AppStore = AppStore.getInstance();
+  @Local mode: string = 'books';
+  @Local tts: TtsController = TtsController.getInstance();
   @Local query: string = '';
   @Local searchOpen: boolean = false;
   @Local filter: string = 'all';
   @Local contentW: number = 328;
-  @Local groupOpen: boolean = false;
+  @Local sheetOpen: boolean = false;
+  @Local panel: string = '';
   @Local groupBook: BookRecord | null = null;
   @Local pendingGroups: string[] = [];
   @Local newGroupName: string = '';
   @Local manageGroups: boolean = false;
+  @Local metaBook: BookRecord | null = null;
+  @Local metaTitle: string = '';
+  @Local metaAuthor: string = '';
+  @Local metaSubjects: string = '';
 
   // ------------------------------------------------------------------ 数据
 
@@ -51,11 +75,24 @@ export struct ShelfPage {
   }
 
   private filterChips(): string[] {
-    const out: string[] = ['all', 'reading', 'finished', 'epub', 'pdf', 'txt'];
+    const out: string[] = ['all', 'reading', 'finished', 'subjects'];
     for (let i = 0; i < this.store.groups.length; i++) {
       out.push(GROUP_FILTER_PREFIX + this.store.groups[i].id);
     }
     return out;
+  }
+
+  private subjectName(): string {
+    if (this.filter.indexOf(SUBJECT_FILTER_PREFIX) === 0) {
+      return this.filter.substring(SUBJECT_FILTER_PREFIX.length);
+    }
+    if (this.filter === UNCATEGORIZED_FILTER) return '未分类';
+    return '';
+  }
+
+  /** 让卡片跟着进度 / 分类变化重建；只按 id 做 key 时，听书推进的进度不会刷新。 */
+  private bookKey(b: BookRecord): string {
+    return `${b.id}:${b.progress.toFixed(3)}:${b.lastReadAt}:${b.finished ? 1 : 0}:${b.missing ? 1 : 0}:${b.title}:${b.subjects.join(',')}`;
   }
 
   private sortLabel(): string {
@@ -69,9 +106,7 @@ export struct ShelfPage {
     if (id === 'all') return '全部';
     if (id === 'reading') return '在读';
     if (id === 'finished') return '已读完';
-    if (id === 'epub') return 'EPUB';
-    if (id === 'pdf') return 'PDF';
-    if (id === 'txt') return 'TXT';
+    if (id === 'subjects') return this.subjectName() || '分类';
     const gid = id.substring(GROUP_FILTER_PREFIX.length);
     for (let i = 0; i < this.store.groups.length; i++) {
       if (this.store.groups[i].id === gid) return this.store.groups[i].name;
@@ -94,9 +129,9 @@ export struct ShelfPage {
     const n = await this.store.importFolder();
     if (n === -1) {
       promptAction.showDialog({
-        title: '当前设备不支持选择文件夹',
+        title: '暂不可用',
         message: '可以改用「选择书籍文件」一次导入一本或多本书。',
-        buttons: [{ text: '选择文件', color: '#2563EB' }, { text: '取消', color: '#6B7280' }]
+        buttons: [{ text: '选择文件', color: Colors.blue }, { text: '取消', color: Colors.slate400 }]
       }).then((res: promptAction.ShowDialogSuccessResponse): void => {
         if (res.index === 0) {
           this.importFiles();
@@ -124,15 +159,28 @@ export struct ShelfPage {
   }
 
   private confirmDelete(b: BookRecord): void {
-    promptAction.showDialog({
-      title: `移除《${b.title}》？`,
-      message: '会删除书架记录、划线与本机书籍副本；原文件（如果是从文件夹授权导入）不受影响。',
-      buttons: [{ text: '移除', color: '#C81E1E' }, { text: '取消', color: '#6B7280' }]
-    }).then((res: promptAction.ShowDialogSuccessResponse): void => {
-      if (res.index === 0) {
-        this.store.removeBook(b.id, true).then((): void => this.onToast('已移除')).catch((): void => this.onToast('移除失败'));
-      }
-    }).catch((): void => {});
+    // 长按菜单是子窗口，点「移除」后菜单还在收起动画里；立刻弹 Dialog 会被菜单窗口吞掉，
+    // 表现就是「点击无反应」。等菜单退场后再用当前页面的 PromptAction 弹确认框。
+    setTimeout((): void => {
+      this.getUIContext().getPromptAction().showDialog({
+        title: `移除《${b.title}》？`,
+        message: '会删除书架记录、划线与本机书籍副本；原文件（如果是从文件夹授权导入）不受影响。',
+        buttons: [{ text: '移除', color: Colors.danger }, { text: '取消', color: Colors.slate400 }]
+      }).then((res: promptAction.ShowDialogSuccessResponse): void => {
+        if (res.index === 0) {
+          this.store.removeBook(b.id, true).then((): void => this.onToast('已移除')).catch((): void => this.onToast('移除失败'));
+        }
+      }).catch((): void => this.onToast('无法打开确认框，请重试'));
+    }, 120);
+  }
+
+  private async startListening(b: BookRecord): Promise<void> {
+    if (this.tts.active && this.tts.bookId === b.id) {
+      this.tts.toggle();
+      return;
+    }
+    await this.tts.startAt(b, b.locator.chapter, b.locator.start);
+    if (!this.tts.active && this.tts.error) this.onToast(this.tts.error);
   }
 
   private openGroups(b: BookRecord | null): void {
@@ -140,7 +188,40 @@ export struct ShelfPage {
     this.manageGroups = b === null;
     this.pendingGroups = b ? b.groupIds.slice() : [];
     this.newGroupName = '';
-    this.groupOpen = true;
+    this.panel = 'groups';
+    this.sheetOpen = true;
+  }
+
+  private openSubjects(): void {
+    this.panel = 'subjects';
+    this.sheetOpen = true;
+  }
+
+  private openMeta(b: BookRecord): void {
+    this.metaBook = b;
+    this.metaTitle = b.title;
+    this.metaAuthor = b.author;
+    this.metaSubjects = b.subjects.join('、');
+    this.panel = 'meta';
+    this.sheetOpen = true;
+  }
+
+  private closePanel(): void {
+    // 先只收起，内容留到 onDisappear 再清；立刻清空会留下一个白色空 Sheet
+    this.sheetOpen = false;
+  }
+
+  private async saveMeta(): Promise<void> {
+    const b = this.metaBook;
+    if (!b) return;
+    await this.store.updateBookMeta(b.id, this.metaTitle, this.metaAuthor, cleanSubjects([this.metaSubjects]));
+    this.closePanel();
+    this.onToast('书籍信息已更新');
+  }
+
+  private pickSubject(name: string): void {
+    this.filter = name === 'all' ? 'all' : (name === UNCATEGORIZED_FILTER ? UNCATEGORIZED_FILTER : SUBJECT_FILTER_PREFIX + name);
+    this.closePanel();
   }
 
   private toggleGroup(g: ShelfGroup): void {
@@ -167,7 +248,7 @@ export struct ShelfPage {
     const res = await promptAction.showDialog({
       title: `删除分组「${g.name}」？`,
       message: '书籍本身不会被删除，只是不再属于这个分组。',
-      buttons: [{ text: '删除', color: '#C81E1E' }, { text: '取消', color: '#6B7280' }]
+      buttons: [{ text: '删除', color: Colors.danger }, { text: '取消', color: Colors.slate400 }]
     });
     if (res.index === 0) {
       await this.store.removeGroup(g.id);
@@ -185,14 +266,14 @@ export struct ShelfPage {
       await this.store.setBookGroups(b.id, this.pendingGroups);
       this.onToast('分组已更新');
     }
-    this.groupOpen = false;
+    this.closePanel();
   }
 
   // ------------------------------------------------------------------ 视图
 
   @Builder
   headerTitle() {
-    Text('棱镜阅读')
+    Text('棱镜阅读器')
       .fontSize(26)
       .fontWeight(FontWeight.Bold)
       .fontColor($r('app.color.text_primary'))
@@ -213,12 +294,17 @@ export struct ShelfPage {
   header() {
     if (this.searchOpen) {
       Row({ space: 8 }) {
-        Search({ value: this.query, placeholder: '搜索书名或作者' })
+        Search({ value: this.query, placeholder: this.mode === 'feeds' ? '搜索订阅文章' : '搜索书名或作者' })
           .height(40)
           .layoutWeight(1)
-          .backgroundColor($r('app.color.bg_secondary'))
+          .backgroundColor($r('app.color.bg_elevated'))
+          .fontColor($r('app.color.text_primary'))
           .placeholderColor($r('app.color.text_muted'))
+          .placeholderFont({ size: 15 })
+          .searchIcon({ color: $r('app.color.text_muted'), size: 18 })
+          .caretStyle({ color: $r('app.color.accent_blue') })
           .textFont({ size: 15 })
+          .border({ width: 1, color: $r('app.color.field_border') })
           .onChange((v: string): void => {
             this.query = v;
           })
@@ -237,47 +323,78 @@ export struct ShelfPage {
       Row({ space: 2 }) {
         this.headerTitle()
         Blank()
-        this.iconAction($r('sys.symbol.magnifyingglass'), '搜索书籍', (): void => {
-          this.searchOpen = true;
-        })
-        Column() {
-          SymbolGlyph(this.store.settings.shelfGrid ? $r('sys.symbol.list_bullet') : $r('sys.symbol.square_grid_2x2'))
-            .fontSize(21)
-            .fontColor([$r('app.color.text_primary')])
-        }
-        .width(44)
-        .height(44)
-        .justifyContent(FlexAlign.Center)
-        .onClick((): void => {
-          this.store.settings.shelfGrid = !this.store.settings.shelfGrid;
-          this.store.settingsChanged();
-        })
-        .accessibilityText(this.store.settings.shelfGrid ? '切换列表' : '切换网格')
-        Column() {
-          SymbolGlyph($r('sys.symbol.plus'))
-            .fontSize(22)
-            .fontColor([$r('app.color.text_primary')])
-        }
-        .width(44)
-        .height(44)
-        .justifyContent(FlexAlign.Center)
-        .accessibilityText('导入书籍')
-        .bindMenu([
-          {
-            value: '选择书籍文件', action: (): void => {
-              this.importFiles();
-            }
-          },
-          {
-            value: '授权本地书库文件夹', action: (): void => {
-              this.importFolder();
-            }
+        this.iconAction($r('sys.symbol.magnifyingglass'), this.mode === 'feeds' ? '搜索订阅文章' : '搜索书籍',
+          (): void => {
+            this.searchOpen = true;
+          })
+        if (this.mode === 'books') {
+          Column() {
+            SymbolGlyph(this.store.settings.shelfGrid ? $r('sys.symbol.list_bullet') : $r('sys.symbol.square_grid_2x2'))
+              .fontSize(21)
+              .fontColor([$r('app.color.text_primary')])
           }
-        ])
+          .width(44)
+          .height(44)
+          .justifyContent(FlexAlign.Center)
+          .onClick((): void => {
+            this.store.settings.shelfGrid = !this.store.settings.shelfGrid;
+            this.store.settingsChanged();
+          })
+          .accessibilityText(this.store.settings.shelfGrid ? '切换列表' : '切换网格')
+          Column() {
+            SymbolGlyph($r('sys.symbol.plus'))
+              .fontSize(22)
+              .fontColor([$r('app.color.text_primary')])
+          }
+          .width(44)
+          .height(44)
+          .justifyContent(FlexAlign.Center)
+          .accessibilityText('导入书籍')
+          .bindMenu([
+            {
+              value: '选择书籍文件', action: (): void => {
+                this.importFiles();
+              }
+            },
+            {
+              value: '授权本地书库文件夹', action: (): void => {
+                this.importFolder();
+              }
+            }
+          ])
+        }
       }
       .width('100%')
       .padding({ left: 16, right: 12, top: 8, bottom: 8 })
     }
+  }
+
+
+  @Builder
+  modeItem(id: string, label: string) {
+    Text(label)
+      .fontSize(13)
+      .fontWeight(this.mode === id ? FontWeight.Medium : FontWeight.Normal)
+      .fontColor(this.mode === id ? $r('app.color.accent_blue') : $r('app.color.text_secondary'))
+      .padding({ left: 14, right: 14, top: 6, bottom: 6 })
+      .borderRadius(8)
+      .backgroundColor(this.mode === id ? $r('app.color.nav_active_bg') : Color.Transparent)
+      .onClick((): void => {
+        this.mode = id;
+        this.searchOpen = false;
+        this.query = '';
+      })
+  }
+
+  @Builder
+  segmentBar() {
+    Row({ space: 2 }) {
+      this.modeItem('books', '书')
+      this.modeItem('feeds', '订阅')
+      Blank()
+    }
+    .width('100%')
+    .padding({ left: 16, right: 16, top: 0, bottom: 8 })
   }
 
   @Builder
@@ -287,13 +404,17 @@ export struct ShelfPage {
         ForEach(this.filterChips(), (id: string) => {
           Text(this.chipLabel(id))
             .fontSize(13)
-            .fontWeight(this.filter === id ? FontWeight.Medium : FontWeight.Normal)
-            .fontColor(this.filter === id ? Color.White : $r('app.color.text_secondary'))
+            .fontWeight((id === 'subjects' ? this.subjectName() !== '' : this.filter === id) ? FontWeight.Medium : FontWeight.Normal)
+            .fontColor((id === 'subjects' ? this.subjectName() !== '' : this.filter === id) ? Color.White : $r('app.color.text_secondary'))
             .padding({ left: 12, right: 12, top: 8, bottom: 8 })
             .borderRadius(9)
-            .backgroundColor(this.filter === id ? $r('app.color.accent_blue') : $r('app.color.bg_secondary'))
-            .border({ width: this.filter === id ? 0 : 0.8, color: $r('app.color.border_subtle') })
+            .backgroundColor((id === 'subjects' ? this.subjectName() !== '' : this.filter === id) ? $r('app.color.accent_solid') : $r('app.color.bg_secondary'))
+            .border({ width: (id === 'subjects' ? this.subjectName() !== '' : this.filter === id) ? 0 : 0.8, color: $r('app.color.border_subtle') })
             .onClick((): void => {
+              if (id === 'subjects') {
+                this.openSubjects();
+                return;
+              }
               this.filter = id;
             })
         }, (id: string): string => id)
@@ -310,6 +431,7 @@ export struct ShelfPage {
     }
     .scrollable(ScrollDirection.Horizontal)
     .scrollBar(BarState.Off)
+    .align(Alignment.TopStart)
     .width('100%')
   }
 
@@ -342,7 +464,7 @@ export struct ShelfPage {
             Row()
               .height(2)
               .width(`${Math.max(2, Math.round((this.next() as BookRecord).progress * 100))}%`)
-              .backgroundColor($r('app.color.accent_blue'))
+              .backgroundColor($r('app.color.accent_solid'))
           }
           .width('100%')
           .height(2)
@@ -398,7 +520,7 @@ export struct ShelfPage {
           .fontColor($r('app.color.text_primary'))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(b.author || bookSubtitle(b))
+        Text(`${formatLabel(b.format)} · ${b.author || bookSubtitle(b)}`)
           .fontSize(12)
           .fontColor($r('app.color.text_muted'))
           .maxLines(1)
@@ -495,6 +617,12 @@ export struct ShelfPage {
     Menu() {
       MenuItem({ content: b.finished ? '标记为在读' : '标记已读完' })
         .onClick((): void => this.toggleFinished(b))
+      MenuItem({ content: this.tts.active && this.tts.bookId === b.id ? (this.tts.playing ? '暂停朗读' : '继续朗读') : '听书' })
+        .onClick((): void => {
+          this.startListening(b);
+        })
+      MenuItem({ content: '编辑信息…' })
+        .onClick((): void => this.openMeta(b))
       MenuItem({ content: '移动到分组…' })
         .onClick((): void => this.openGroups(b))
       MenuItem({ content: '移除…' })
@@ -584,7 +712,7 @@ export struct ShelfPage {
               GridItem() {
                 this.gridItem(b)
               }
-            }, (b: BookRecord): string => b.id)
+            }, (b: BookRecord): string => this.bookKey(b))
           }
           .columnsTemplate(`repeat(${this.columns()}, 1fr)`)
           .columnsGap(Layout.shelfGap(this.store.currentBreakpoint))
@@ -598,7 +726,7 @@ export struct ShelfPage {
             }
             ForEach(this.visible(), (b: BookRecord) => {
               this.listItem(b)
-            }, (b: BookRecord): string => b.id)
+            }, (b: BookRecord): string => this.bookKey(b))
           }
           .width('100%')
         }
@@ -635,7 +763,7 @@ export struct ShelfPage {
           .padding({ left: 12, top: 8, bottom: 8 })
           .onClick((): void => {
             if (this.manageGroups) {
-              this.groupOpen = false;
+              this.closePanel();
             } else {
               this.commitGroups();
             }
@@ -659,7 +787,7 @@ export struct ShelfPage {
           .height(38)
           .fontSize(13)
           .fontColor(Color.White)
-          .backgroundColor($r('app.color.accent_blue'))
+          .backgroundColor($r('app.color.accent_solid'))
           .borderRadius(9)
           .enabled(this.newGroupName.trim().length > 0)
           .onClick((): void => {
@@ -721,22 +849,189 @@ export struct ShelfPage {
     .height('100%')
   }
 
+  @Builder
+  subjectRow(label: string, count: number, selected: boolean, onTap: () => void) {
+    Row({ space: 10 }) {
+      SymbolGlyph(selected ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.circle'))
+        .fontSize(20)
+        .fontColor([selected ? $r('app.color.accent_blue') : $r('app.color.text_muted')])
+      Text(label)
+        .fontSize(15)
+        .fontColor($r('app.color.text_primary'))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
+      Text(`${count}`)
+        .fontSize(12)
+        .fontColor($r('app.color.text_muted'))
+        .fontFeature('"tnum" on')
+    }
+    .width('100%')
+    .height(50)
+    .padding({ left: 20, right: 20 })
+    .onClick((): void => onTap())
+  }
+
+  @Builder
+  subjectSheet() {
+    Column() {
+      Row() {
+        Text('按内容分类')
+          .fontSize(17)
+          .fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.text_primary'))
+        Blank()
+        Text('完成')
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.accent_blue'))
+          .padding({ left: 12, top: 8, bottom: 8 })
+          .onClick((): void => this.closePanel())
+      }
+      .width('100%')
+      .padding({ left: 20, right: 12, top: 14, bottom: 6 })
+
+      List() {
+        ListItem() {
+          this.subjectRow('全部内容', this.store.books.length, this.filter === 'all', (): void => {
+            this.pickSubject('all');
+          })
+        }
+        ListItem() {
+          this.subjectRow('未分类', uncategorizedCount(this.store.books), this.filter === UNCATEGORIZED_FILTER,
+            (): void => {
+              this.pickSubject(UNCATEGORIZED_FILTER);
+            })
+        }
+        ForEach(subjectCounts(this.store.books), (s: SubjectCount) => {
+          ListItem() {
+            this.subjectRow(s.name, s.count,
+              this.filter === SUBJECT_FILTER_PREFIX + s.name, (): void => {
+                this.pickSubject(s.name);
+              })
+          }
+        }, (s: SubjectCount): string => s.name)
+      }
+      .width('100%')
+      .layoutWeight(1)
+      .scrollBar(BarState.Off)
+      .divider({ strokeWidth: 0.6, color: $r('app.color.divider'), startMargin: 20, endMargin: 20 })
+
+      if (subjectCounts(this.store.books).length === 0) {
+        Text('长按书籍 → 编辑信息，可以添加内容分类。')
+          .fontSize(12)
+          .fontColor($r('app.color.text_muted'))
+          .width('100%')
+          .textAlign(TextAlign.Center)
+          .padding({ top: 18, bottom: 24 })
+      }
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  @Builder
+  metaField(label: string, value: string, placeholder: string, onChange: (v: string) => void) {
+    Column({ space: 6 }) {
+      Text(label)
+        .fontSize(12)
+        .fontColor($r('app.color.text_muted'))
+      TextInput({ text: value, placeholder: placeholder })
+        .height(42)
+        .fontSize(15)
+        .backgroundColor($r('app.color.bg_primary'))
+        .fontColor($r('app.color.text_primary'))
+        .placeholderColor($r('app.color.text_muted'))
+        .onChange((v: string): void => onChange(v))
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  metaSheet() {
+    Column() {
+      Row() {
+        Text('书籍信息')
+          .fontSize(17)
+          .fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.text_primary'))
+        Blank()
+        Text('保存')
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.metaTitle.trim() ? $r('app.color.accent_blue') : $r('app.color.text_muted'))
+          .padding({ left: 12, top: 8, bottom: 8 })
+          .onClick((): void => {
+            if (this.metaTitle.trim()) this.saveMeta();
+          })
+      }
+      .width('100%')
+      .padding({ left: 20, right: 12, top: 14, bottom: 6 })
+
+      Column({ space: 16 }) {
+        this.metaField('书名', this.metaTitle, '书名', (v: string): void => {
+          this.metaTitle = v;
+        })
+        this.metaField('作者', this.metaAuthor, '作者', (v: string): void => {
+          this.metaAuthor = v;
+        })
+        this.metaField('内容分类', this.metaSubjects, '历史、技术、文学', (v: string): void => {
+          this.metaSubjects = v;
+        })
+        Text('用顿号或逗号分隔；分类会出现在书架筛选中。')
+          .fontSize(11)
+          .fontColor($r('app.color.text_muted'))
+      }
+      .width('100%')
+      .padding({ left: 20, right: 20, top: 12 })
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  @Builder
+  panelBody() {
+    if (this.panel === 'groups') {
+      this.groupSheet()
+    } else if (this.panel === 'subjects') {
+      this.subjectSheet()
+    } else if (this.panel === 'meta') {
+      this.metaSheet()
+    }
+  }
+
   build() {
     Column() {
       this.header()
-      this.chips()
-      this.body()
+      this.segmentBar()
+      if (this.mode === 'books') {
+        this.chips()
+        this.body()
+      } else {
+        Column() {
+          FeedsView({
+            query: this.query,
+            onOpenArticle: (id: string): void => this.onOpenArticle(id),
+            onToast: (msg: string): void => this.onToast(msg)
+          })
+        }
+        .width('100%')
+        .layoutWeight(1)
+      }
     }
     .width('100%')
     .height('100%')
     .backgroundColor($r('app.color.bg_primary'))
-    .bindSheet($$this.groupOpen, this.groupSheet(), {
-      detents: [SheetSize.FIT_CONTENT, SheetSize.LARGE],
+    .bindSheet($$this.sheetOpen, this.panelBody(), {
+      height: this.panel === 'meta' ? 480 : 560,
       showClose: false,
       dragBar: true,
       backgroundColor: $r('app.color.bg_elevated'),
       onDisappear: (): void => {
         this.groupBook = null;
+        this.metaBook = null;
+        this.panel = '';
       }
     })
   }

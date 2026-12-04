@@ -1,3 +1,4 @@
+import { Colors } from '../common/Colors';
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
@@ -10,7 +11,7 @@ const COVER_W = 360;
 const COVER_H = 510;
 /** 文字封面的配色（按书名稳定挑选，同一本书每次生成的封面一致）。 */
 const PALETTE: string[] = [
-  '#1E3A8A', '#475569', '#0F766E', '#B45309', '#6D28D9', '#BE123C', '#2563EB', '#334155', '#0E7490', '#7C2D12'
+  Colors.blueDeep, Colors.slate600, Colors.teal, Colors.goldText, Colors.violetLight, Colors.rose, Colors.blue, Colors.slate700, Colors.cyan, Colors.rust
 ];
 
 /**
@@ -156,7 +157,7 @@ export class CoverStore {
       const fmtStyle: text.TextStyle = { color: { alpha: 190, red: 255, green: 255, blue: 255 }, fontSize: 18, heightOnly: true, heightScale: 1.3, halfLeading: true };
       const fb = new text.ParagraphBuilder({ textStyle: fmtStyle, maxLines: 1 }, fc);
       fb.pushStyle(fmtStyle);
-      fb.addText(`棱镜阅读 · ${formatLabel}`);
+      fb.addText(`棱镜阅读器 · ${formatLabel}`);
       const fp = fb.build();
       fp.layoutSync(COVER_W - 64);
       fp.paint(canvas, 32, 26);

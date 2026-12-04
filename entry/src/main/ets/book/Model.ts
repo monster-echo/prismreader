@@ -39,6 +39,8 @@ export interface BookRecord {
   fileSize: number;
   coverPath: string;
   description: string;
+  /** 内容分类：EPUB dc:subject / PDF subject+keywords / 用户手动编辑；空数组 = 未分类 */
+  subjects: string[];
   groupIds: string[];
   progress: number;
   locator: ReadingLocator;
@@ -112,7 +114,7 @@ export function cloneBook(b: BookRecord): BookRecord {
   return {
     id: b.id, title: b.title, author: b.author, format: b.format, uri: b.uri, localPath: b.localPath,
     fileHash: b.fileHash, fileSize: b.fileSize, coverPath: b.coverPath, description: b.description,
-    groupIds: b.groupIds.slice(), progress: b.progress, locator: cloneLocator(b.locator),
+    subjects: b.subjects.slice(), groupIds: b.groupIds.slice(), progress: b.progress, locator: cloneLocator(b.locator),
     chapterTitle: b.chapterTitle, totalReadMs: b.totalReadMs, lastReadAt: b.lastReadAt, addedAt: b.addedAt,
     finished: b.finished, fromFolder: b.fromFolder, missing: b.missing
   };

@@ -1,6 +1,12 @@
-import { LegalDocParams, ReaderLaunchParams } from '../common/Types';
+import { Colors } from '../common/Colors';
+import { ReaderLaunchParams } from '../common/Types';
 import { Layout } from '../common/Layout';
-import { PrivacyConsentDialog } from '../components/PrivacyConsentDialog';
+import { TtsMiniBar } from '../components/TtsMiniBar';
+import { TtsPanel } from '../components/TtsPanel';
+import { ReaderTheme } from '../common/Types';
+import { ThemeManager } from '../common/ThemeManager';
+import { TtsController } from '../services/TtsController';
+import { FeedStore } from '../feeds/FeedStore';
 import { AppStore } from '../services/AppStore';
 import { ShelfPage } from '../shelf/ShelfPage';
 import { NotesPage } from '../notes/NotesPage';
@@ -10,7 +16,7 @@ import { SettingsPage } from '../settings/SettingsPage';
  * 应用壳：书架 / 笔记 / 我的。
  *
  * 手机与折叠屏用底部 Tab；平板横屏与 2in1（lg / xl）换成左侧栏，内容宽度收在 Layout.contentMax。
- * 首启先过隐私弹窗；系统文件管理器送进来的书在同意后再导入并直接打开。
+ * 隐私声明由平台隐私托管在启动前展示；系统文件管理器送进来的书直接导入并打开。
  */
 @Entry
 @ComponentV2
@@ -18,13 +24,21 @@ struct Index {
   @Local store: AppStore = AppStore.getInstance();
   @Local tab: string = 'shelf';
   @Local ready: boolean = false;
-  @Local showPrivacy: boolean = false;
   @Local toast: string = '';
+  @Local tts: TtsController = TtsController.getInstance();
+  @Local ttsOpen: boolean = false;
 
   private toastTimer: number = -1;
 
   aboutToAppear(): void {
+    const ctx = this.store.getContext();
+    if (ctx) TtsController.getInstance().init(ctx, this.store);
     this.boot();
+  }
+
+  @Monitor('tts.active')
+  onTtsActive(): void {
+    if (!this.tts.active) this.ttsOpen = false;
   }
 
   aboutToDisappear(): void {
@@ -39,11 +53,8 @@ struct Index {
       });
     }
     this.ready = true;
-    if (!this.store.settings.privacyAccepted) {
-      this.showPrivacy = true;
-    } else {
-      this.consumeOpen();
-    }
+    FeedStore.getInstance().init(this.store).catch((): void => {});
+    this.consumeOpen();
   }
 
   @Monitor('store.openRequest')
@@ -59,7 +70,7 @@ struct Index {
   }
 
   private consumeOpen(): void {
-    if (!this.ready || this.showPrivacy) return;
+    if (!this.ready) return;
     const id = this.store.openRequest;
     if (!id) return;
     this.store.clearOpenRequest();
@@ -67,9 +78,21 @@ struct Index {
   }
 
   private openBook(bookId: string, chapter: number, start: number): void {
+    // 订阅文章的划线笔记用 feed:<itemId> 作为书 id：从笔记页点回来要回到文章阅读页
+    if (bookId.indexOf('feed:') === 0) {
+      this.openArticle(bookId.substring(5));
+      return;
+    }
     const params: ReaderLaunchParams = { bookId: bookId, chapter: chapter, start: start };
     this.getUIContext().getRouter().pushUrl({ url: 'pages/ReaderPage', params: params }).catch((): void => {
       this.say('无法打开阅读页');
+    });
+  }
+
+  private openArticle(id: string): void {
+    const params: ReaderLaunchParams = { bookId: '', chapter: 0, start: 0, articleId: id };
+    this.getUIContext().getRouter().pushUrl({ url: 'pages/ReaderPage', params: params }).catch((): void => {
+      this.say('无法打开文章');
     });
   }
 
@@ -87,28 +110,6 @@ struct Index {
     }, 2200);
   }
 
-  private onAccept(): void {
-    this.store.acceptPrivacyPolicy().then((): void => {
-      this.showPrivacy = false;
-      this.say('书架已就绪');
-      this.consumeOpen();
-    }).catch((): void => {
-      this.say('初始化失败，请重启应用');
-    });
-  }
-
-  private onDecline(): void {
-    const ctx = this.store.getContext();
-    if (ctx) {
-      ctx.terminateSelf().catch((): void => {});
-    }
-  }
-
-  private openLegal(doc: string): void {
-    const p: LegalDocParams = { docType: doc === 'agreement' ? 'agreement' : 'privacy' };
-    this.getUIContext().getRouter().pushUrl({ url: 'pages/LegalPage', params: p }).catch((): void => {});
-  }
-
   onBackPress(): boolean {
     if (this.tab !== 'shelf') {
       this.tab = 'shelf';
@@ -121,6 +122,19 @@ struct Index {
 
   private wide(): boolean {
     return this.store.currentBreakpoint === 'lg' || this.store.currentBreakpoint === 'xl';
+  }
+
+  private appTheme(): ReaderTheme {
+    const dark = ThemeManager.isEffectiveDark();
+    return {
+      id: 'app', name: 'App',
+      paper: dark ? Colors.night : Colors.paper,
+      ink: dark ? Colors.inkOnNight : Colors.ink,
+      sub: dark ? Colors.slate300 : Colors.slate500,
+      bar: dark ? Colors.nightCard : Colors.white,
+      line: dark ? Colors.nightLineSoft : Colors.lineSoft,
+      dark: dark
+    };
   }
 
   /** 宽屏时内容不超过 contentMax，剩余空间左右均分，避免书架贴着侧栏、右侧一大片空白。 */
@@ -160,7 +174,7 @@ struct Index {
           .width(30)
           .height(30)
           .borderRadius(8)
-        Text('棱镜阅读')
+        Text('棱镜阅读器')
           .fontSize(16)
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.text_primary'))
@@ -189,10 +203,11 @@ struct Index {
       this.tabItem('settings', $r('sys.symbol.person_fill'), '我的')
     }
     .width('100%')
-    .height(56 + this.store.navBarVp)
-    .padding({ bottom: this.store.navBarVp })
+    .height(56)
     .backgroundColor($r('app.color.bg_secondary'))
     .border({ width: { top: 0.6 }, color: $r('app.color.border_subtle') })
+    // 背景铺到手势条下面；内容只用 56vp，不再叠加 navBarVp（会变成双层空白）
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
   }
 
   @Builder
@@ -220,6 +235,7 @@ struct Index {
     if (this.tab === 'shelf') {
       ShelfPage({
         onOpenBook: (id: string): void => this.openBook(id, -1, -1),
+        onOpenArticle: (id: string): void => this.openArticle(id),
         onToast: (msg: string): void => this.say(msg)
       })
     } else if (this.tab === 'notes') {
@@ -245,8 +261,21 @@ struct Index {
         if (this.wide()) {
           Row() {
             this.sidebar()
-            Row() {
-              this.currentPage()
+            Column() {
+              Column() {
+                this.currentPage()
+              }
+              .layoutWeight(1)
+              .width('100%')
+              if (this.tts.active) {
+                TtsMiniBar({
+                  tts: this.tts, theme: this.appTheme(),
+                  onOpen: (): void => {
+                    this.ttsOpen = true;
+                  },
+                  onClose: (): void => this.tts.stop()
+                })
+              }
             }
             .layoutWeight(1)
             .height('100%')
@@ -261,6 +290,15 @@ struct Index {
             }
             .layoutWeight(1)
             .width('100%')
+            if (this.tts.active) {
+              TtsMiniBar({
+                tts: this.tts, theme: this.appTheme(),
+                onOpen: (): void => {
+                  this.ttsOpen = true;
+                },
+                onClose: (): void => this.tts.stop()
+              })
+            }
             this.tabBar()
           }
           .width('100%')
@@ -279,11 +317,37 @@ struct Index {
         .justifyContent(FlexAlign.Center)
       }
 
+      if (this.ttsOpen && this.tts.active) {
+        Column()
+          .width('100%')
+          .height('100%')
+          .backgroundColor(Colors.scrim40)
+          .zIndex(30)
+          .onClick((): void => {
+            this.ttsOpen = false;
+          })
+        Column() {
+          TtsPanel({
+            tts: this.tts, theme: this.appTheme(),
+            onClose: (): void => {
+              this.ttsOpen = false;
+            }
+          })
+        }
+        .width('100%')
+        .height(560)
+        .position({ x: 0, y: this.store.windowHeightVp - 560 })
+        .backgroundColor(this.appTheme().bar)
+        .borderRadius({ topLeft: 18, topRight: 18 })
+        .clip(true)
+        .zIndex(31)
+      }
+
       if (this.toast) {
         Text(this.toast)
           .fontSize(13)
           .fontColor(Color.White)
-          .backgroundColor('#E61A1D24')
+          .backgroundColor(Colors.glassInk)
           .padding({ left: 16, right: 16, top: 9, bottom: 9 })
           .borderRadius(10)
           .margin({ bottom: 96 })
@@ -291,14 +355,6 @@ struct Index {
           .textAlign(TextAlign.Center)
           .constraintSize({ maxWidth: '86%' })
           .zIndex(40)
-      }
-
-      if (this.showPrivacy) {
-        PrivacyConsentDialog({
-          onAccept: (): void => this.onAccept(),
-          onDecline: (): void => this.onDecline(),
-          onOpenDoc: (doc: string): void => this.openLegal(doc)
-        })
       }
     }
     .width('100%')

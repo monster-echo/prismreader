@@ -1,13 +1,17 @@
 import { suite, ok, eq } from './harness';
 import {
   GROUP_FILTER_PREFIX,
+  SUBJECT_FILTER_PREFIX,
+  UNCATEGORIZED_FILTER,
   continueCandidate,
   filterBooks,
   formatLabel,
   formatSize,
   searchBooks,
   shelfSubtitle,
-  sortBooks
+  sortBooks,
+  subjectCounts,
+  uncategorizedCount
 } from '../entry/src/main/ets/book/ShelfLogic';
 import { BookRecord, newLocator } from '../entry/src/main/ets/book/Model';
 
@@ -15,7 +19,7 @@ function book(id: string, title: string, author: string, format: string, addedAt
   progress: number, extra: Partial<BookRecord> = {}): BookRecord {
   const b: BookRecord = {
     id: id, title: title, author: author, format: format as BookRecord['format'], uri: 'file://docs/' + id,
-    localPath: '/data/' + id, fileHash: id, fileSize: 1024, coverPath: '', description: '', groupIds: [],
+    localPath: '/data/' + id, fileHash: id, fileSize: 1024, coverPath: '', description: '', subjects: [], groupIds: [],
     progress: progress, locator: newLocator(0, 0), chapterTitle: '', totalReadMs: 0, lastReadAt: lastReadAt,
     addedAt: addedAt, finished: false, fromFolder: false, missing: false
   };
@@ -23,10 +27,10 @@ function book(id: string, title: string, author: string, format: string, addedAt
 }
 
 const books: BookRecord[] = [
-  book('a', '设计心理学', '诺曼', 'epub', 100, 900, 0.42),
-  book('b', '深入理解计算机系统', 'Bryant', 'pdf', 200, 0, 0),
-  book('c', '三体全集', '刘慈欣', 'txt', 300, 1200, 0.78, { groupIds: ['g1'] }),
-  book('d', '人类简史', '赫拉利', 'epub', 400, 500, 1, { finished: true }),
+  book('a', '设计心理学', '诺曼', 'epub', 100, 900, 0.42, { subjects: ['历史', '设计'] }),
+  book('b', '深入理解计算机系统', 'Bryant', 'pdf', 200, 0, 0, { subjects: ['技术'] }),
+  book('c', '三体全集', '刘慈欣', 'txt', 300, 1200, 0.78, { groupIds: ['g1'], subjects: ['科幻'] }),
+  book('d', '人类简史', '赫拉利', 'epub', 400, 500, 1, { finished: true, subjects: ['历史'] }),
   book('e', '旧书', '作者', 'txt', 500, 0, 0, { missing: true })
 ];
 
@@ -43,12 +47,17 @@ suite('shelf filter', () => {
   eq(filterBooks(books, 'epub').map((b: BookRecord): string => b.id), ['a', 'd'], 'format epub');
   eq(filterBooks(books, 'pdf').map((b: BookRecord): string => b.id), ['b'], 'format pdf');
   eq(filterBooks(books, GROUP_FILTER_PREFIX + 'g1').map((b: BookRecord): string => b.id), ['c'], 'custom group');
+  eq(filterBooks(books, SUBJECT_FILTER_PREFIX + '历史').map((b: BookRecord): string => b.id), ['a', 'd'], 'subject');
+  eq(filterBooks(books, UNCATEGORIZED_FILTER).map((b: BookRecord): string => b.id), ['e'], 'uncategorized');
+  eq(subjectCounts(books).map((s): string => `${s.name}:${s.count}`), ['历史:2', '技术:1', '科幻:1', '设计:1'], 'counts');
+  eq(uncategorizedCount(books), 1, 'uncategorized count');
 });
 
 suite('shelf search', () => {
   eq(searchBooks(books, '诺曼').map((b: BookRecord): string => b.id), ['a'], 'by author');
   eq(searchBooks(books, '设计').map((b: BookRecord): string => b.id), ['a'], 'by title');
   eq(searchBooks(books, '刘 三体').map((b: BookRecord): string => b.id), ['c'], 'all terms must match');
+  eq(searchBooks(books, '历史').map((b: BookRecord): string => b.id), ['a', 'd'], 'by subject');
   eq(searchBooks(books, '  ').length, 5, 'blank returns all');
 });
 

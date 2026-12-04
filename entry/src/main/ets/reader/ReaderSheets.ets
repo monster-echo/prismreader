@@ -1,8 +1,12 @@
+import { Colors } from '../common/Colors';
+import { common } from '@kit.AbilityKit';
 import { TocEntry } from '../book/Blocks';
+import { VariantMode } from '../book/Variant';
 import { AnnotationRecord, PageMode } from '../book/Model';
 import { ReaderSettings, ReaderTheme } from '../common/Types';
 import { ThemeManager } from '../common/ThemeManager';
 import { AppStore } from '../services/AppStore';
+import { VariantService } from '../services/VariantService';
 import { FontOption } from '../services/FontManager';
 import { ReaderSession } from './ReaderSession';
 import { ReaderThemes } from './ReaderThemes';
@@ -23,7 +27,7 @@ export struct SheetHeader {
   build() {
     Row() {
       Text(this.title)
-        .fontSize(17)
+        .fontSize(20)
         .fontWeight(FontWeight.Bold)
         .fontColor(this.theme.ink)
       Blank()
@@ -99,7 +103,7 @@ export struct ThemeSlider {
     Slider({ value: this.value, min: this.min, max: this.max, step: this.step, style: SliderStyle.OutSet })
       .selectedColor(ReaderThemes.accent(this.theme))
       .trackColor(this.theme.line)
-      .blockColor(this.theme.dark ? '#C8CDD6' : '#FFFFFF')
+      .blockColor(this.theme.dark ? Colors.slate200 : Colors.white)
       .trackThickness(3)
       .width('100%')
       .onChange((v: number): void => this.onChange(v))
@@ -252,11 +256,21 @@ export struct TypographySheet {
       ink: this.theme.ink,
       sub: this.theme.sub
     }, this.settings.fontFamily, this.settings.customFonts);
+    VariantService.init(this.getUIContext().getHostContext() as common.UIAbilityContext);
+    this.session.setVariant(VariantService.dictFor(this.settings.variant));
     this.session.refresh();
     this.store.settingsChanged();
   }
 
   @Local store: AppStore = AppStore.getInstance();
+
+  private variantOptions(): VariantOption[] {
+    return [
+      { id: 'off', label: '原文' },
+      { id: 't2s', label: '转简体' },
+      { id: 's2t', label: '转繁体' }
+    ];
+  }
 
   private density(): number {
     return this.getUIContext().vp2px(1);
@@ -364,6 +378,21 @@ export struct TypographySheet {
         .width('100%')
         .padding({ top: 8 })
 
+        SheetLabel({ theme: this.theme, text: '繁简' })
+        Flex({ wrap: FlexWrap.Wrap }) {
+          ForEach(this.variantOptions(), (m: VariantOption) => {
+            Column() {
+              Chip({ theme: this.theme, label: m.label, selected: this.settings.variant === m.id, onTap: (): void => {
+                this.settings.variant = m.id;
+                this.apply();
+              } })
+            }
+            .margin({ right: 8, bottom: 8 })
+          }, (m: VariantOption): string => m.id)
+        }
+        .width('100%')
+        .padding({ top: 8 })
+
         SheetLabel({ theme: this.theme, text: '字体', value: this.fontName() })
         Scroll() {
           Row({ space: 8 }) {
@@ -389,6 +418,7 @@ export struct TypographySheet {
         }
         .scrollable(ScrollDirection.Horizontal)
         .scrollBar(BarState.Off)
+        .align(Alignment.TopStart)
         .width('100%')
         Blank().height(28)
       }
@@ -407,7 +437,7 @@ export struct TypographySheet {
     const list: PageModeOption[] = [
       { id: 'cover', label: '覆盖' },
       { id: 'slide', label: '平移' },
-      { id: 'curl', label: '仿真' },
+      { id: 'curl', label: '翻转' },
       { id: 'scroll', label: '上下滚动' }
     ];
     return list;
@@ -423,6 +453,11 @@ export struct TypographySheet {
 
 interface PageModeOption {
   id: string;
+  label: string;
+}
+
+interface VariantOption {
+  id: VariantMode;
   label: string;
 }
 

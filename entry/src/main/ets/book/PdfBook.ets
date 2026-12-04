@@ -54,6 +54,10 @@ export class PdfBook {
   outline: PdfOutlineItem[] = [];
   title: string = '';
   author: string = '';
+  /** subject + keywords，内容分类 */
+  subjects: string[] = [];
+  filePath: string = '';
+  filePassword: string = '';
   private doc: pdfService.PdfDocument | null = null;
   private path: string = '';
   private crops: Map<number, PdfCrop | null> = new Map();
@@ -74,6 +78,8 @@ export class PdfBook {
         return result;
       }
       const book = new PdfBook(doc, path);
+      book.filePath = path;
+      book.filePassword = password;
       try {
         book.sizeBytes = fs.statSync(path).size;
       } catch (_e) {
@@ -108,9 +114,14 @@ export class PdfBook {
       const md = doc.getMetadata();
       this.title = md.title || '';
       this.author = md.author || '';
+      const raw: string[] = [];
+      if (md.subject) raw.push(md.subject);
+      if (md.keywords) raw.push(md.keywords);
+      this.subjects = raw;
     } catch (_e) {
       this.title = '';
       this.author = '';
+      this.subjects = [];
     }
     try {
       const walk = (list: pdfService.Bookmark[], level: number): void => {
@@ -160,15 +171,31 @@ export class PdfBook {
   /**
    * 渲染一页（或页面上的一个区域）到指定像素尺寸。
    * outW / outH 是输出位图的像素尺寸；crop 为空表示整页。
+   * 注意：PDFKit 的 PdfMatrix.width/height 表示缩放后的整页目标尺寸，
+   * 必须与 bitmapWidth/bitmapHeight 对齐，否则只会裁切出左上角局部。
    */
   render(index: number, outW: number, outH: number, crop: PdfCrop | null): image.PixelMap | null {
     if (!this.doc || index < 0 || index >= this.pageCount) return null;
     try {
       const page = this.doc.getPage(index);
-      const matrix: pdfService.PdfMatrix = crop
-        ? { x: crop.x, y: crop.y, width: crop.w, height: crop.h, rotate: 0 }
-        : { x: 0, y: 0, width: this.widths[index], height: this.heights[index], rotate: 0 };
-      return page.getAreaPixelMap(matrix, Math.max(1, Math.round(outW)), Math.max(1, Math.round(outH)), false, false);
+      const w = Math.max(1, Math.round(outW));
+      const h = Math.max(1, Math.round(outH));
+      if (!crop) {
+        const matrix: pdfService.PdfMatrix = { x: 0, y: 0, width: w, height: h, rotate: 0 };
+        return page.getAreaPixelMap(matrix, w, h, false, false);
+      }
+      const pw = Math.max(1, this.widths[index]);
+      const ph = Math.max(1, this.heights[index]);
+      const sx = w / Math.max(1, crop.w);
+      const sy = h / Math.max(1, crop.h);
+      const matrix: pdfService.PdfMatrix = {
+        x: Math.round(crop.x * sx),
+        y: Math.round(crop.y * sy),
+        width: Math.max(w, Math.round(pw * sx)),
+        height: Math.max(h, Math.round(ph * sy)),
+        rotate: 0
+      };
+      return page.getAreaPixelMap(matrix, w, h, false, false);
     } catch (e) {
       hilog.warn(0x0001, TAG, 'render %{public}d failed: %{public}s', index, JSON.stringify(e));
       return null;
@@ -308,10 +335,12 @@ export class PdfBook {
     return hits;
   }
 
+  /** 某一页的可提取文字（扫描件可能为空），朗读用。 */
   pageText(index: number): string {
     if (!this.doc || index < 0 || index >= this.pageCount) return '';
     try {
-      return this.doc.getPage(index).getTextContent();
+      const content = this.doc.getPage(index).getTextContent();
+      return content ? content.replace(/\s+/g, ' ').trim() : '';
     } catch (_e) {
       return '';
     }

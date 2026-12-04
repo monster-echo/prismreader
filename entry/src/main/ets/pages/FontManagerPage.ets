@@ -1,3 +1,4 @@
+import { Colors } from '../common/Colors';
 import { common } from '@kit.AbilityKit';
 import { promptAction } from '@kit.ArkUI';
 import { CustomFont } from '../book/Model';
@@ -58,7 +59,7 @@ struct FontManagerPage {
     const res = await promptAction.showDialog({
       title: `删除字体「${f.displayName}」？`,
       message: '字体文件会从本机删除；已经用该字体排版的页面会回到系统默认。',
-      buttons: [{ text: '删除', color: '#C81E1E' }, { text: '取消', color: '#6B7280' }]
+      buttons: [{ text: '删除', color: Colors.danger }, { text: '取消', color: Colors.slate400 }]
     });
     if (res.index !== 0) return;
     FontManager.deleteCustom(f);

@@ -6,6 +6,7 @@ import prismNative from 'libprismreader.so';
 import { AppConstants } from '../common/Constants';
 import { BookFormat, BookRecord, newLocator } from '../book/Model';
 import { formatLabel } from '../book/ShelfLogic';
+import { cleanSubjects } from '../book/Subjects';
 import { EpubBook } from '../book/EpubBook';
 import { PdfBook } from '../book/PdfBook';
 import { TxtBook, TxtIndexResult } from '../book/TxtBook';
@@ -154,7 +155,8 @@ export class BookImporter {
 
   /** 文件名 → 书名 / 作者：「《书名》作者」「书名 - 作者」「书名 作者」都是常见命名。 */
   static titleFromFileName(fileName: string): string[] {
-    let base = fileName.replace(/\.(epub|txt|pdf)$/i, '').replace(/[._]/g, ' ').replace(/\s+/g, ' ').trim();
+    let base = fileName.replace(/\.(epub|txt|pdf)$/i, '').replace(/[._]/g, ' ')
+      .replace(/[-_](utf-?8|gbk|gb2312)$/i, '').replace(/\s+/g, ' ').trim();
     let author = '';
     const m1 = /^《(.+?)》\s*(.*)$/.exec(base);
     if (m1 && m1.length > 2) {
@@ -402,6 +404,7 @@ export class BookImporter {
     let author = BookImporter.titleFromFileName(fileName)[1];
     let description = '';
     let coverPath = '';
+    let subjects: string[] = [];
     try {
       if (format === 'epub') {
         const zipPath = fromFolder ? await BookImporter.cachedSource(ctx, uri, hash, 'epub') : localPath;
@@ -410,6 +413,7 @@ export class BookImporter {
           title = (book.info.title && book.info.title !== '未命名') ? book.info.title : title;
           author = book.info.author || author;
           description = book.info.description || '';
+          subjects = cleanSubjects(book.info.subjects);
           if (book.coverPath) {
             coverPath = await CoverStore.fromImageFile(ctx, hash, book.coverPath);
           }
@@ -418,8 +422,9 @@ export class BookImporter {
         const pdfPath = fromFolder ? await BookImporter.cachedSource(ctx, uri, hash, 'pdf') : localPath;
         const opened = PdfBook.open(pdfPath, '');
         if (opened.book) {
-          if (opened.book.title) title = opened.book.title;
+          if (opened.book.title && !/\.(dvi|tex|pdf|docx?)$/i.test(opened.book.title)) title = opened.book.title;
           if (opened.book.author) author = opened.book.author;
+          subjects = cleanSubjects(opened.book.subjects);
           const thumb = opened.book.render(0, 540, Math.round(540 * opened.book.heights[0] / Math.max(1, opened.book.widths[0])), null);
           if (thumb) {
             coverPath = await CoverStore.save(ctx, hash, thumb);
@@ -440,6 +445,7 @@ export class BookImporter {
     } catch (e) {
       log('cover failed', e);
     }
+    if (subjects.length === 0 && existing) subjects = existing.subjects.slice();
     const record: BookRecord = {
       id: hash,
       title: title,
@@ -451,6 +457,7 @@ export class BookImporter {
       fileSize: size,
       coverPath: coverPath,
       description: description,
+      subjects: subjects,
       groupIds: existing ? existing.groupIds.slice() : [],
       progress: existing ? existing.progress : 0,
       locator: existing ? existing.locator : newLocator(),
@@ -501,7 +508,7 @@ export class BookImporter {
   }
 
   /**
-   * 内置《棱镜阅读使用指南》：唯一的随包示例书。首次启动时装进书架，之后不重复导入。
+   * 内置《棱镜阅读器使用指南》：唯一的随包示例书。首次启动时装进书架，之后不重复导入。
    * ID 固定，备份恢复后也在；uri 用 rawfile:// 标记「随包内置」，永远不算文件失效。
    */
   static async ensureGuideBook(ctx: common.UIAbilityContext, sink: ImportSink): Promise<void> {
@@ -519,15 +526,17 @@ export class BookImporter {
           fs.closeSync(file.fd);
         }
       }
-      let title = '棱镜阅读使用指南';
-      let author = '棱镜阅读';
+      let title = '棱镜阅读器使用指南';
+      let author = '棱镜阅读器';
       let description = '';
       let coverPath = '';
+      let subjects: string[] = [];
       const book = await EpubBook.open(zipPath, BookFiles.epubWorkDir(ctx, AppConstants.GUIDE_BOOK_ID));
       if (book) {
         title = (book.info.title && book.info.title !== '未命名') ? book.info.title : title;
         author = book.info.author || author;
         description = book.info.description || '';
+        subjects = cleanSubjects(book.info.subjects);
         if (book.coverPath) {
           coverPath = await CoverStore.fromImageFile(ctx, AppConstants.GUIDE_BOOK_ID, book.coverPath);
         }
@@ -544,6 +553,7 @@ export class BookImporter {
         fileSize: 0,
         coverPath: coverPath,
         description: description,
+        subjects: subjects,
         groupIds: [],
         progress: 0,
         locator: newLocator(),

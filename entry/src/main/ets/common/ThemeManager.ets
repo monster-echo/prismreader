@@ -1,3 +1,4 @@
+import { Colors } from './Colors';
 import { common, Configuration, ConfigurationConstant, EnvironmentCallback } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -89,7 +90,7 @@ export class ThemeManager {
     const rm = ThemeManager.appContext?.resourceManager;
     if (rm) {
       try {
-        return ThemeManager.toHex(rm.getColorSync($r('app.color.bg_primary'))) !== '#F1F3F6';
+        return ThemeManager.toHex(rm.getColorSync($r('app.color.bg_primary'))) !== Colors.paper;
       } catch (_e) {
         // fall through
       }
@@ -97,7 +98,7 @@ export class ThemeManager {
     return false;
   }
 
-  private static applyChrome(bg: string, fg: string): void {
+  private static applyChrome(bg: string, fg: string, navBg: string = ''): void {
     const win = ThemeManager.mainWindow;
     if (!win) return;
     try {
@@ -105,7 +106,8 @@ export class ThemeManager {
       win.setWindowSystemBarProperties({
         statusBarColor: bg,
         statusBarContentColor: fg,
-        navigationBarColor: bg,
+        // 底部手势区跟 Tab 栏同色：否则会看到「白条 + 灰条」两层底
+        navigationBarColor: navBg || bg,
         navigationBarContentColor: fg
       }).catch(() => {});
     } catch (_e) {
@@ -114,7 +116,8 @@ export class ThemeManager {
   }
 
   private static chromeFor(dark: boolean): void {
-    ThemeManager.applyChrome(dark ? '#0B0C10' : '#F1F3F6', dark ? '#F3F4F6' : '#16181D');
+    ThemeManager.applyChrome(dark ? Colors.night : Colors.paper, dark ? Colors.inkOnNight : Colors.ink,
+      dark ? Colors.nightCard : Colors.white);
   }
 
   /**
@@ -126,7 +129,7 @@ export class ThemeManager {
     if (!win) return;
     try {
       if (active) {
-        ThemeManager.applyChrome(paperColor || '#000000', inkColor || '#FFFFFF');
+        ThemeManager.applyChrome(paperColor || Colors.black, inkColor || Colors.white);
         return;
       }
       ThemeManager.chromeFor(ThemeManager.resolveDark());

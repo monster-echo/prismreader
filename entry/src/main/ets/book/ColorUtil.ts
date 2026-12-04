@@ -1,3 +1,4 @@
+import { Colors } from '../common/Colors';
 /** 颜色小工具（纯 TS）：主题色板与划线色都用 '#RRGGBB' / '#AARRGGBB' 字符串，绘制前再转成数值。 */
 
 export function hexToRgb(hex: string): number[] {
@@ -51,7 +52,7 @@ export function mix(a: string, b: string, t: number): string {
 
 /** 由字符串稳定地挑一个颜色（书封兜底配色）。 */
 export function pickPaletteColor(key: string, palette: string[]): string {
-  if (palette.length === 0) return '#2563EB';
+  if (palette.length === 0) return Colors.blue;
   let h = 0;
   for (let i = 0; i < key.length; i++) {
     h = (h * 31 + key.charCodeAt(i)) >>> 0;

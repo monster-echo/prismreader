@@ -2,15 +2,23 @@
   "string": [
     {
       "name": "module_desc",
-      "value": "棱镜阅读：纯本地 EPUB / TXT / PDF 阅读器"
+      "value": "棱镜阅读器：纯本地 EPUB / TXT / PDF 阅读器"
     },
     {
       "name": "EntryAbility_desc",
-      "value": "棱镜阅读主入口"
+      "value": "棱镜阅读器主入口"
     },
     {
       "name": "EntryAbility_label",
-      "value": "棱镜阅读"
+      "value": "棱镜阅读器"
+    },
+    {
+      "name": "widget_reading_name",
+      "value": "阅读进度"
+    },
+    {
+      "name": "widget_reading_desc",
+      "value": "显示当前在读与进度"
     }
   ]
 }

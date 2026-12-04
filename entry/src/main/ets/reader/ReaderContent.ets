@@ -1,13 +1,22 @@
+import prismNative from 'libprismreader.so';
+import { curves } from '@kit.ArkUI';
+import { displaySync } from '@kit.ArkGraphics2D';
+import { Colors } from '../common/Colors';
+import { common } from '@kit.AbilityKit';
 import { image } from '@kit.ImageKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { vibrator } from '@kit.SensorServiceKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { AnnotationColor, AnnotationRecord, cloneAnnotation } from '../book/Model';
+import { hexToRgb } from '../book/ColorUtil';
 import { sentenceRange } from '../book/Blocks';
 import { ReaderSettings, ReaderTheme } from '../common/Types';
 import { AppStore } from '../services/AppStore';
 import { PageRef, ReaderSession } from './ReaderSession';
 import { ReaderThemes } from './ReaderThemes';
+import { ChapterLayout, LaidBlock } from './Typesetter';
+import { LaidLine } from '../book/Paginator';
+import { PageTurnFeedback } from '../services/PageTurnFeedback';
 
 const TAG = 'PrismContent';
 /** 手指移动超过这个距离才认为是拖动翻页（vp）。 */
@@ -80,7 +89,7 @@ interface LayerXform {
  * 翻页几何。dragX 在 [−页宽, 0] 表示往后翻，[0, 页宽] 表示往前翻。
  * - 平移：两页一起动。
  * - 覆盖：往后翻时新页从右盖上来；往前翻时旧页向右滑开。
- * - 仿真：当前页沿左缘做带透视的翻转，翻过 90° 后隐藏，下面露出目标页。
+ * - 翻转：当前页沿左缘做带透视的翻转，翻过 90° 后隐藏，下面露出目标页（平面翻转，非书页卷曲）。
  */
 function layerXform(which: string, turning: string, mode: string, dragX: number, w: number): LayerXform {
   const t = w > 0 ? dragX / w : 0;
@@ -147,6 +156,8 @@ export struct ReaderContent {
   @Local selStart: number = 0;
   @Local selEnd: number = 0;
   @Local selChapter: number = 0;
+  /** 双页时选区在左页(0)还是右页(1) */
+  @Local selPage: number = 0;
   @Local selRects: RectVp[] = [];
   @Local handleA: PosVp = { x: -100, y: -100 };
   @Local handleB: PosVp = { x: -100, y: -100 };
@@ -155,6 +166,26 @@ export struct ReaderContent {
   @Local editing: AnnotationRecord | null = null;
   @Local noteDraft: string = '';
   @Local noteEditing: boolean = false;
+  @Local pageFade: number = 1;
+  @Local pageScale: number = 1;
+  @Local pageShift: number = 0;
+  @Local pageTilt: number = 0;
+  @Local flipShadowLeft: number = 0;
+  @Local flipShadowRight: number = 0;
+  @Local gpuCurlActive: boolean = false;
+  @Local gpuCurlReady: boolean = false;
+  private curlController: XComponentController = new XComponentController();
+  @Local peelLeft: number = 0;
+  @Local peelRight: number = 0;
+  @Local programmatic: boolean = false;
+  @Local flippingSpread: boolean = false;
+  @Local flipAngle: number = 0;
+  @Local flipFrom: image.PixelMap | null = null;
+  @Local flipUnder: image.PixelMap | null = null;
+  @Local flippingBack: boolean = false;
+  @Local flipBackAngle: number = 0;
+  @Local flipFromLeft: image.PixelMap | null = null;
+  @Local flipUnderLeft: image.PixelMap | null = null;
 
   private overlayCtx: CanvasRenderingContext2D = new CanvasRenderingContext2D(new RenderingContextSettings(true));
   private density: number = 1;
@@ -163,20 +194,49 @@ export struct ReaderContent {
   private touchStartY: number = 0;
   private touchStartAt: number = 0;
   private dragging: boolean = false;
+  private dragVelocity: number = 0;
+  private lastMoveAt: number = 0;
+  private lastMoveX: number = 0;
   private ignoreTouch: boolean = false;
   private longPressTimer: number = -1;
   private settleTimer: number = -1;
+  private gpuAnimSync: displaySync.DisplaySync | null = null;
+  private gpuDragging: boolean = false;
+  private gpuAnimating: boolean = false;
+  private gpuPrepared: boolean = false;
+  private gpuPreparing: boolean = false;
+  private gpuBackward: boolean = false;
+  private gpuProgress: number = 0;
+  private gpuTouchYNorm: number = 0.55;
+  private gpuDragSeq: number = 0;
   private handleBase: PosVp = { x: 0, y: 0 };
+  private noteCtrl: TextAreaController = new TextAreaController();
   private overlayReady: boolean = false;
 
   aboutToAppear(): void {
     this.density = this.getUIContext().vp2px(1);
+    PageTurnFeedback.warmup(this.getUIContext().getHostContext() as common.UIAbilityContext);
   }
 
   aboutToDisappear(): void {
     this.clearLongPress();
     if (this.settleTimer >= 0) {
       clearTimeout(this.settleTimer);
+      this.settleTimer = -1;
+    }
+    this.stopGpuSync();
+    prismNative.releasePageCurl();
+  }
+
+  private stopGpuSync(): void {
+    if (this.gpuAnimSync) {
+      try {
+        this.gpuAnimSync.stop();
+        this.gpuAnimSync.off('frame');
+      } catch (_e) {
+        // 忽略已停止的 DisplaySync
+      }
+      this.gpuAnimSync = null;
     }
   }
 
@@ -192,9 +252,9 @@ export struct ReaderContent {
     return this.cols > 1 ? Math.min(this.viewW, 1200) : Math.min(this.viewW, 760);
   }
 
-  /** 正文页面区域（vp）。 */
+  /** 正文页面区域（vp）。双页无缝拼接在书脊中缝，由阴影表现装订立体感。 */
   private pageW(): number {
-    return this.cols > 1 ? (this.contentW() - 32) / 2 : this.contentW();
+    return this.cols > 1 ? this.contentW() / 2 : this.contentW();
   }
 
   /** 页面整体在窗口里的左偏移（宽屏时把书页居中）。 */
@@ -227,10 +287,20 @@ export struct ReaderContent {
     this.cols = this.settings.twoPage && landscape && this.viewW >= 600 && this.mode() !== 'scroll' ? 2 : 1;
     const mh = this.settings.marginHVp * this.density;
     const mv = this.marginVPx();
-    // 会话里的视口是「正文内容区」；位图 = 内容区 + 四周页边距
+    const footerPx = this.mode() === 'scroll' ? 0 : Math.round(30 * this.density);
+    const footerFontPx = Math.round(12 * this.density);
+    // 会话里的视口是「正文内容区」；位图 = 内容区 + 四周页边距 + 页脚区
     const wpx = Math.max(120, Math.round(this.pageW() * this.density) - 2 * mh);
-    const hpx = Math.max(120, Math.round(this.pageH() * this.density) - 2 * mv);
-    this.session.setViewport({ width: wpx, height: hpx, marginH: mh, marginV: mv });
+    const hpx = Math.max(120, Math.round(this.pageH() * this.density) - 2 * mv - footerPx);
+    this.session.setViewport({
+      width: wpx,
+      height: hpx,
+      marginH: mh,
+      marginV: mv,
+      footerH: footerPx,
+      footerFontPx: footerFontPx,
+      twoPage: this.cols > 1
+    });
     this.session.setContinuous(this.mode() === 'scroll');
   }
 
@@ -282,9 +352,9 @@ export struct ReaderContent {
       this.scrollSource.setCount(s.pageCount);
       return;
     }
-    this.cur = s.bitmap({ chapter: s.chapterIndex, page: s.pageIndex });
+    this.cur = s.bitmap({ chapter: s.chapterIndex, page: s.pageIndex }, 'left');
     if (this.cols > 1 && s.pageIndex + 1 < s.pageCount) {
-      this.right = s.bitmap({ chapter: s.chapterIndex, page: s.pageIndex + 1 });
+      this.right = s.bitmap({ chapter: s.chapterIndex, page: s.pageIndex + 1 }, 'right');
     } else {
       this.right = null;
     }
@@ -296,9 +366,13 @@ export struct ReaderContent {
     return this.cols > 1 ? 2 : 1;
   }
 
+  private useGpuCurl(): boolean {
+    if (this.mode() === 'scroll') return false;
+    return this.cols > 1 || this.mode() === 'curl';
+  }
+
   private beginTurn(dx: number): void {
-    // 双页对开不做跟手翻页（两页一起动太重），只响应轻点
-    if (this.cols > 1) return;
+    if (this.useGpuCurl()) return;
     const dir = dx < 0 ? 'next' : 'prev';
     const ref = this.session.relativeRef(dir === 'next' ? 1 : -1);
     if (!ref) return;
@@ -336,14 +410,21 @@ export struct ReaderContent {
     if (this.turning === 'none') return;
     const w = this.pageW();
     const dir = this.turning;
-    if (Math.abs(this.dragX) > w * 0.3) {
-      this.getUIContext().animateTo({ duration: 200, curve: Curve.FastOutSlowIn }, (): void => {
-        this.dragX = dir === 'next' ? -w : w;
+    const forward = dir === 'next';
+    const sameDir = forward ? this.dragVelocity < 0 : this.dragVelocity > 0;
+    const fast = sameDir && Math.abs(this.dragVelocity) > 0.35;
+    const commit = Math.abs(this.dragX) > w * 0.24 || fast;
+    if (commit) {
+      PageTurnFeedback.play(this.getUIContext().getHostContext() as common.UIAbilityContext);
+      // 快速甩动时用更短、更硬的收尾；慢慢拖过半时用柔和阻尼
+      const speed = Math.min(1, Math.abs(this.dragVelocity) / 2.2);
+      const duration = Math.round(260 - speed * 120);
+      this.getUIContext().animateTo({ duration: duration, curve: Curve.Friction }, (): void => {
+        this.dragX = forward ? -w : w;
       });
-      // 动画结束后新页已经完全盖住旧页：提交翻页，等 pageKey 变化再撤层
       this.settleTimer = setTimeout((): void => {
         this.settleTimer = -1;
-        this.session.step(dir === 'next' ? 1 : -1).then((changed: boolean): void => {
+        this.session.step(forward ? 1 : -1).then((changed: boolean): void => {
           if (!changed) {
             this.cancelTurn();
           }
@@ -353,15 +434,171 @@ export struct ReaderContent {
           this.dragX = 0;
           this.other = null;
         });
-      }, 210);
+      }, duration + 10);
     } else {
-      this.cancelTurn();
+      // 没过阈值：带一点阻尼弹回，而不是线性弹回
+      const duration = Math.max(140, 210 - Math.abs(this.dragVelocity) * 30);
+      this.getUIContext().animateTo({ duration: duration, curve: curves.springMotion(0.3, 0.78) }, (): void => {
+        this.dragX = 0;
+      });
+      this.settleTimer = setTimeout((): void => {
+        this.settleTimer = -1;
+        this.turning = 'none';
+        this.other = null;
+      }, duration + 10);
     }
   }
 
-  private async turnBy(delta: number): Promise<void> {
-    if (this.turning !== 'none') return;
+  private sleep(ms: number): Promise<void> {
+    return new Promise<void>((resolve: () => void): void => {
+      setTimeout(resolve, ms);
+    });
+  }
+
+  private async turnBy(delta: number, speed: number = 0): Promise<void> {
+    if (this.turning !== 'none' || this.gpuAnimating || this.gpuDragging) return;
+    if (this.useGpuCurl()) {
+      const ok = await this.runGpuFlip(delta < 0, speed);
+      if (ok) return;
+    }
+    if (this.cols === 1 && await this.animateSingleTurn(delta, speed)) {
+      return;
+    }
+    if (this.cols > 1) {
+      if (delta > 0 && await this.bookFlipSpread(speed)) {
+        return;
+      }
+      if (delta < 0 && await this.bookFlipSpreadBack(speed)) {
+        return;
+      }
+      await this.crossFadeTurn(delta, speed);
+      return;
+    }
+    // 单页没有相邻页位图（或目标还在排版）时退回淡入淡出
+    await this.crossFadeTurn(delta, speed);
+  }
+
+  /** 单页：复用拖动翻页的平移/覆盖/翻转几何，点按也有完整动作。 */
+  private async animateSingleTurn(delta: number, speed: number = 0): Promise<boolean> {
+    const ref = this.session.relativeRef(delta * this.stepSize());
+    if (!ref) return false;
+    const pm = this.session.bitmap(ref);
+    if (!pm) return false;
+    const dir = delta > 0 ? 'next' : 'prev';
+    this.programmatic = true;
+    this.other = pm;
+    this.turning = dir;
+    this.dragX = 0;
+    PageTurnFeedback.play(this.getUIContext().getHostContext() as common.UIAbilityContext);
+    const duration = Math.max(180, 250 - Math.min(70, speed * 30));
+    this.getUIContext().animateTo({ duration: duration, curve: speed > 0.5 ? Curve.Friction : Curve.EaseInOut }, (): void => {
+      this.dragX = dir === 'next' ? -this.pageW() : this.pageW();
+    });
+    await this.sleep(duration + 10);
     const changed = await this.session.step(delta * this.stepSize());
+    this.turning = 'none';
+    this.dragX = 0;
+    this.other = null;
+    this.programmatic = false;
+    if (changed) {
+      this.pageFade = 1;
+      this.pageScale = 1;
+    }
+    return changed;
+  }
+
+  /** 双页向前翻回退方案（GPU Surface 未就绪时使用）。 */
+  private async bookFlipSpread(speed: number = 0): Promise<boolean> {
+    const s = this.session;
+    if (!this.right || s.pageIndex + 1 >= s.pageCount) return false;
+    const underRef: PageRef = {
+      chapter: s.chapterIndex,
+      page: Math.min(s.pageCount - 1, s.pageIndex + 3)
+    };
+    const under = s.bitmap(underRef, 'right');
+    if (!under) return false;
+    this.flipFrom = this.right;
+    this.flipUnder = under;
+    this.flippingSpread = true;
+    this.flipAngle = 0;
+    this.flipShadowLeft = 0;
+    PageTurnFeedback.play(this.getUIContext().getHostContext() as common.UIAbilityContext);
+    const duration = Math.max(190, 290 - Math.min(90, speed * 35));
+    this.getUIContext().animateTo({ duration: duration, curve: speed > 0.5 ? Curve.Friction : Curve.EaseInOut }, (): void => {
+      this.flipAngle = -90;
+      this.flipShadowLeft = 0.42;
+    });
+    await this.sleep(duration + 10);
+    const changed = await this.session.step(this.stepSize());
+    this.flippingSpread = false;
+    this.flipAngle = 0;
+    this.flipShadowLeft = 0;
+    this.flipFrom = null;
+    this.flipUnder = null;
+    if (!changed) {
+      this.onToast('已经是最后一页了');
+    }
+    return changed;
+  }
+
+  /** 双页向后翻回退方案（GPU Surface 未就绪时使用）。 */
+  private async bookFlipSpreadBack(speed: number = 0): Promise<boolean> {
+    const s = this.session;
+    if (!this.cur || s.pageIndex <= 0) return false;
+    const underRef: PageRef = {
+      chapter: s.chapterIndex,
+      page: Math.max(0, s.pageIndex - 2)
+    };
+    const under = s.bitmap(underRef, 'left');
+    if (!under) return false;
+    this.flipFromLeft = this.cur;
+    this.flipUnderLeft = under;
+    this.flippingBack = true;
+    this.flipBackAngle = 0;
+    this.flipShadowRight = 0;
+    PageTurnFeedback.play(this.getUIContext().getHostContext() as common.UIAbilityContext);
+    const duration = Math.max(190, 290 - Math.min(90, speed * 35));
+    this.getUIContext().animateTo({ duration: duration, curve: speed > 0.5 ? Curve.Friction : Curve.EaseInOut }, (): void => {
+      this.flipBackAngle = 90;
+      this.flipShadowRight = 0.42;
+    });
+    await this.sleep(duration + 10);
+    const changed = await this.session.step(-this.stepSize());
+    this.flippingBack = false;
+    this.flipBackAngle = 0;
+    this.flipShadowRight = 0;
+    this.flipFromLeft = null;
+    this.flipUnderLeft = null;
+    if (!changed) {
+      this.onToast('已经是第一页了');
+    }
+    return changed;
+  }
+
+  /** 双页：整屏做一次很轻的压暗 + 缩放，避免两页瞬切。 */
+  private async crossFadeTurn(delta: number, speed: number = 0): Promise<void> {
+    const dir = delta > 0 ? -1 : 1;
+    PageTurnFeedback.play(this.getUIContext().getHostContext() as common.UIAbilityContext);
+    const outDur = Math.max(90, 140 - Math.min(40, speed * 12));
+    this.getUIContext().animateTo({ duration: outDur, curve: Curve.EaseIn }, (): void => {
+      this.pageFade = 0.35;
+      this.pageScale = 0.99;
+      this.pageShift = dir * 38;
+      this.pageTilt = dir * 1.8;
+    });
+    await this.sleep(outDur + 10);
+    const changed = await this.session.step(delta * this.stepSize());
+    // 新一屏从反方向滑回来，动作比单纯淡入明显
+    this.pageShift = dir === 1 ? -38 : 38;
+    this.pageScale = 1.01;
+    this.pageTilt = dir === 1 ? -1.8 : 1.8;
+    const inDur = Math.max(160, 230 - Math.min(60, speed * 15));
+    this.getUIContext().animateTo({ duration: inDur, curve: Curve.EaseOut }, (): void => {
+      this.pageFade = 1;
+      this.pageScale = 1;
+      this.pageShift = 0;
+      this.pageTilt = 0;
+    });
     if (!changed) {
       this.onToast(delta > 0 ? '已经是最后一页了' : '已经是第一页了');
     }
@@ -371,9 +608,9 @@ export struct ReaderContent {
 
   private nearHandle(xVp: number, yVp: number): boolean {
     if (!this.selActive) return false;
-    const da = Math.hypot(xVp - this.handleA.x, yVp - this.handleA.y);
-    const db = Math.hypot(xVp - this.handleB.x, yVp - this.handleB.y);
-    return da < 34 || db < 34;
+    const da = Math.hypot(xVp - this.handleA.x, yVp - (this.handleA.y + this.topPadVp - 14));
+    const db = Math.hypot(xVp - this.handleB.x, yVp - (this.handleB.y + this.topPadVp + 14));
+    return da < 36 || db < 36;
   }
 
   private handleTouch(event: TouchEvent): void {
@@ -381,10 +618,17 @@ export struct ReaderContent {
     const x = t ? t.x : this.touchStartX;
     const y = t ? t.y : this.touchStartY;
     if (event.type === TouchType.Down) {
+      if (this.gpuAnimating) {
+        this.ignoreTouch = true;
+        return;
+      }
       this.touchStartX = x;
       this.touchStartY = y;
       this.touchStartAt = Date.now();
       this.dragging = false;
+      this.dragVelocity = 0;
+      this.lastMoveAt = Date.now();
+      this.lastMoveX = x;
       this.ignoreTouch = this.nearHandle(x, y);
       if (!this.ignoreTouch && this.turning === 'none' && !this.noteEditing) {
         this.clearLongPress();
@@ -399,17 +643,33 @@ export struct ReaderContent {
       if (this.ignoreTouch) return;
       const dx = x - this.touchStartX;
       const dy = y - this.touchStartY;
+      const now = Date.now();
+      const dt = now - this.lastMoveAt;
+      if (dt > 0) {
+        const inst = (x - this.lastMoveX) / dt;
+        this.dragVelocity = this.dragVelocity * 0.45 + inst * 0.55;
+      }
+      this.lastMoveAt = now;
+      this.lastMoveX = x;
       if (!this.dragging && Math.hypot(dx, dy) > DRAG_SLOP) {
         this.dragging = true;
         this.clearLongPress();
       }
-      if (this.dragging && this.mode() !== 'scroll' && Math.abs(dx) > Math.abs(dy) * 1.2) {
-        this.dragMove(dx);
+      if (this.dragging && this.mode() !== 'scroll' && !this.barsVisible && !this.selActive && !this.editing) {
+        if (this.gpuDragging || (this.useGpuCurl() && Math.abs(dx) > Math.abs(dy) * 1.15)) {
+          this.handleGpuDragMove(dx, y);
+        } else if (Math.abs(dx) > Math.abs(dy) * 1.2) {
+          this.dragMove(dx);
+        }
       }
     } else if (event.type === TouchType.Up) {
       this.clearLongPress();
       if (this.ignoreTouch) {
         this.ignoreTouch = false;
+        return;
+      }
+      if (this.gpuDragging) {
+        this.handleGpuDragEnd(x - this.touchStartX);
         return;
       }
       if (this.turning !== 'none') {
@@ -420,12 +680,22 @@ export struct ReaderContent {
         }
         return;
       }
+      if (this.dragging && this.useGpuCurl() && !this.barsVisible && !this.selActive && !this.editing) {
+        const dx = x - this.touchStartX;
+        const dy = y - this.touchStartY;
+        if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+          this.turnBy(dx < 0 ? 1 : -1, Math.abs(this.dragVelocity)).catch((): void => {});
+          return;
+        }
+      }
       if (!this.dragging && Date.now() - this.touchStartAt < 400) {
         this.onTap(x, y);
       }
     } else if (event.type === TouchType.Cancel) {
       this.clearLongPress();
-      if (this.turning !== 'none') {
+      if (this.gpuDragging) {
+        this.handleGpuDragCancel();
+      } else if (this.turning !== 'none') {
         this.cancelTurn();
       }
     }
@@ -437,6 +707,7 @@ export struct ReaderContent {
     if (this.selActive) {
       this.selActive = false;
       this.selRects = [];
+      this.selPage = 0;
       this.editing = null;
       return;
     }
@@ -456,9 +727,9 @@ export struct ReaderContent {
     if (this.ready && yPx >= 0 && yPx <= this.pageH() * this.density) {
       let page = s.pageIndex;
       let localX = xVp - this.pageLeft();
-      if (this.cols > 1 && localX > this.pageW() + 32) {
+      if (this.cols > 1 && localX > this.pageW()) {
         page = s.pageIndex + 1;
-        localX = localX - this.pageW() - 32;
+        localX = localX - this.pageW();
       }
       const ref: PageRef = { chapter: s.chapterIndex, page: page };
       const offset = s.hitTest(localX * this.density, yPx, ref);
@@ -482,14 +753,41 @@ export struct ReaderContent {
 
   // ------------------------------------------------------------------ 选区
 
+  /** 长按选当前行；找不到行时退回句子范围。 */
+  private lineRange(layout: ChapterLayout, offset: number): number[] {
+    for (let i = 0; i < layout.blocks.length; i++) {
+      const b: LaidBlock = layout.blocks[i];
+      if (b.kind !== 'text' || b.blockLength <= 0) continue;
+      const blockStart = b.blockStart;
+      const blockEnd = blockStart + b.blockLength;
+      if (offset < blockStart || offset > blockEnd) continue;
+      for (let k = 0; k < b.lines.length; k++) {
+        const line: LaidLine = b.lines[k];
+        const start = blockStart + line.startIndex;
+        const end = blockStart + line.endIndex;
+        if (offset >= start && offset <= end + 1) {
+          return [start, Math.max(start + 1, end)];
+        }
+      }
+    }
+    return sentenceRange(layout.text, offset, offset + 1);
+  }
+
   private startSelection(xVp: number, yVp: number): void {
     const s = this.session;
     const layout = s.currentLayout();
     if (!layout || !this.ready) return;
     const yPx = (yVp - this.topPadVp) * this.density - this.marginVPx();
     if (yPx < 0 || yPx > this.pageH() * this.density) return;
-    const ref: PageRef = { chapter: s.chapterIndex, page: s.pageIndex };
-    const offset = s.hitTest((xVp - this.pageLeft()) * this.density, yPx, ref);
+    let pageOffset = 0;
+    let localX = xVp - this.pageLeft();
+    if (this.cols > 1 && localX > this.pageW()) {
+      pageOffset = 1;
+      localX -= this.pageW();
+    }
+    const pageIndex = Math.min(s.pageCount - 1, s.pageIndex + pageOffset);
+    const ref: PageRef = { chapter: s.chapterIndex, page: pageIndex };
+    const offset = s.hitTest(localX * this.density, yPx, ref);
     if (offset < 0) return;
     const existing = s.annotationAt(offset, s.chapterIndex);
     if (existing) {
@@ -497,9 +795,10 @@ export struct ReaderContent {
       this.noteDraft = existing.noteText;
       return;
     }
-    const range = sentenceRange(layout.text, offset, offset + 1);
+    const range = this.lineRange(layout, offset);
     if (range[1] <= range[0]) return;
     this.selChapter = s.chapterIndex;
+    this.selPage = pageIndex - s.pageIndex;
     this.selStart = range[0];
     this.selEnd = range[1];
     this.selActive = true;
@@ -514,7 +813,9 @@ export struct ReaderContent {
   /** 选区 → 页面坐标里的矩形与两个把手的位置。 */
   private updateSelectionGeometry(): void {
     const s = this.session;
-    const page = s.currentPage();
+    const page = s.pageIfCached({ chapter: this.selChapter, page: s.pageIndex + this.selPage })
+      || s.currentPage();
+    const pageX = this.pageLeft() + (this.selPage > 0 ? this.pageW() : 0);
     const rects: RectVp[] = [];
     let handleA: PosVp = { x: -100, y: -100 };
     let handleB: PosVp = { x: -100, y: -100 };
@@ -527,9 +828,9 @@ export struct ReaderContent {
         const r = flow[i];
         if (r.bottom <= topPx || r.top >= topPx + hPx) continue;
         const one: RectVp = {
-          left: r.left / this.density + this.pageLeft(),
+          left: r.left / this.density + pageX,
           top: (Math.max(r.top, topPx) - topPx) / this.density,
-          right: r.right / this.density + this.pageLeft(),
+          right: r.right / this.density + pageX,
           bottom: (Math.min(r.bottom, topPx + hPx) - topPx) / this.density
         };
         rects.push(one);
@@ -537,10 +838,10 @@ export struct ReaderContent {
       const ca = s.caretAt(this.selStart, this.selChapter);
       const cb = s.caretAt(this.selEnd, this.selChapter);
       if (ca && ca.top >= topPx - 1 && ca.top <= topPx + hPx) {
-        handleA = { x: ca.left / this.density + this.pageLeft(), y: (ca.top - topPx) / this.density };
+        handleA = { x: ca.left / this.density + pageX, y: (ca.top - topPx) / this.density };
       }
       if (cb && cb.bottom >= topPx - 1 && cb.bottom <= topPx + hPx + 1) {
-        handleB = { x: cb.left / this.density + this.pageLeft(), y: (cb.bottom - topPx) / this.density };
+        handleB = { x: cb.left / this.density + pageX, y: (cb.bottom - topPx) / this.density };
       }
     }
     this.selRects = rects;
@@ -559,7 +860,7 @@ export struct ReaderContent {
     const ctx = this.overlayCtx;
     ctx.clearRect(0, 0, this.viewW, this.pageH());
     if (!this.selActive) return;
-    const accent = this.theme().dark ? '#7FA8F8' : '#2563EB';
+    const accent = this.theme().dark ? Colors.blueSoft : Colors.blue;
     ctx.fillStyle = accent;
     ctx.globalAlpha = 0.2;
     for (let i = 0; i < this.selRects.length; i++) {
@@ -574,9 +875,12 @@ export struct ReaderContent {
     const s = this.session;
     if (!this.selActive || this.selChapter !== s.chapterIndex) return;
     const base = this.handleBase;
-    const xPx = (base.x + dx - this.pageLeft()) * this.density;
-    const yPx = (base.y + dy - this.topPadVp) * this.density - this.marginVPx();
-    const ref: PageRef = { chapter: s.chapterIndex, page: s.pageIndex };
+    const pageX = this.pageLeft() + (this.selPage > 0 ? this.pageW() : 0);
+    const xPx = (base.x + dx - pageX) * this.density;
+    // base.y 已经是相对于页顶的坐标（不含 topPadVp）；向行内偏移 8vp 确保命中文字行
+    const sampleYVp = base.y + dy + (which === 'a' ? 8 : -8);
+    const yPx = sampleYVp * this.density - this.marginVPx();
+    const ref: PageRef = { chapter: s.chapterIndex, page: s.pageIndex + this.selPage };
     const p = s.hitTest(xPx, yPx, ref);
     if (p < 0) return;
     if (which === 'a') {
@@ -739,40 +1043,83 @@ export struct ReaderContent {
   }
 
   @Builder
-  selectionHandle(pos: PosVp, which: string) {
-    // 视觉把手（竖线 + 圆点），整个 44vp 高的区域都可作为拖动触控区
+  selectionHandleA() {
+    // 起点把手：圆点在上、竖线在下，直接读 this.handleA 让 ArkUI 响应更新
     Column() {
       Column()
         .width(16)
         .height(16)
         .borderRadius(8)
-        .backgroundColor(this.theme().dark ? '#7FA8F8' : '#2563EB')
+        .backgroundColor(this.theme().dark ? Colors.blueSoft : Colors.blue)
         .border({ width: 1.5, color: Color.White })
       Column()
         .width(3)
         .height(18)
         .borderRadius(1.5)
-        .backgroundColor(this.theme().dark ? '#7FA8F8' : '#2563EB')
+        .backgroundColor(this.theme().dark ? Colors.blueSoft : Colors.blue)
     }
-    .width(32)
-    .height(36)
+    .width(36)
+    .height(40)
+    .justifyContent(FlexAlign.End)
     .alignItems(HorizontalAlign.Center)
-    .hitTestBehavior(HitTestMode.Transparent)
+    .hitTestBehavior(HitTestMode.Block)
+    .onTouch((e: TouchEvent): void => {
+      e.stopPropagation();
+    })
     .gesture(
       PanGesture({ fingers: 1, distance: 1 })
         .onActionStart((): void => {
-          this.handleBase = { x: pos.x, y: pos.y };
+          this.handleBase = { x: this.handleA.x, y: this.handleA.y };
         })
         .onActionUpdate((e: GestureEvent): void => {
-          this.dragHandle(which, e.offsetX, e.offsetY);
+          this.dragHandle('a', e.offsetX, e.offsetY);
         })
     )
-    .position({ x: pos.x - 16, y: which === 'a' ? pos.y - 32 : pos.y - 2 })
+    .position({ x: this.handleA.x - 18, y: this.handleA.y + this.topPadVp - 34 })
+    .zIndex(12)
+  }
+
+  @Builder
+  selectionHandleB() {
+    // 终点把手：竖线在上、圆点在下，直接读 this.handleB 让 ArkUI 响应更新
+    Column() {
+      Column()
+        .width(3)
+        .height(18)
+        .borderRadius(1.5)
+        .backgroundColor(this.theme().dark ? Colors.blueSoft : Colors.blue)
+      Column()
+        .width(16)
+        .height(16)
+        .borderRadius(8)
+        .backgroundColor(this.theme().dark ? Colors.blueSoft : Colors.blue)
+        .border({ width: 1.5, color: Color.White })
+    }
+    .width(36)
+    .height(40)
+    .justifyContent(FlexAlign.Start)
+    .alignItems(HorizontalAlign.Center)
+    .hitTestBehavior(HitTestMode.Block)
+    .onTouch((e: TouchEvent): void => {
+      e.stopPropagation();
+    })
+    .gesture(
+      PanGesture({ fingers: 1, distance: 1 })
+        .onActionStart((): void => {
+          this.handleBase = { x: this.handleB.x, y: this.handleB.y };
+        })
+        .onActionUpdate((e: GestureEvent): void => {
+          this.dragHandle('b', e.offsetX, e.offsetY);
+        })
+    )
+    .position({ x: this.handleB.x - 18, y: this.handleB.y + this.topPadVp - 6 })
     .zIndex(12)
   }
 
   private xf(which: string): LayerXform {
-    return layerXform(which, this.turning, this.mode(), this.dragX, this.pageW());
+    // 点按翻页固定用书页翻转；拖动时仍尊重用户选的翻页模式
+    const mode = this.programmatic ? 'curl' : this.mode();
+    return layerXform(which, this.turning, mode, this.dragX, this.pageW());
   }
 
   private rotateOf(xf: LayerXform): RotateOptions {
@@ -780,7 +1127,7 @@ export struct ReaderContent {
       const plain: RotateOptions = { angle: 0 };
       return plain;
     }
-    const flip: RotateOptions = { x: 0, y: 1, z: 0, angle: xf.angle, centerX: 0, centerY: '50%' };
+    const flip: RotateOptions = { x: 0, y: 1, z: 0, angle: xf.angle, centerX: 0, centerY: '50%', perspective: 1000 };
     return flip;
   }
 
@@ -789,14 +1136,21 @@ export struct ReaderContent {
       const none: ShadowOptions = { radius: 0, color: Color.Transparent, offsetX: 0, offsetY: 0 };
       return none;
     }
-    const on: ShadowOptions = { radius: 18, color: '#55000000', offsetX: -6, offsetY: 0 };
+    const on: ShadowOptions = { radius: 18, color: Colors.scrim33, offsetX: -6, offsetY: 0 };
     return on;
   }
 
   @Builder
   curLayer() {
-    Column() {
+    Stack({ alignContent: Alignment.TopStart }) {
       this.curImage()
+      if (this.xf('cur').flip) {
+        Column()
+          .width('100%')
+          .height('100%')
+          .linearGradient({ angle: 90, colors: [[Colors.scrim40, 0], [Color.Transparent, 0.55]] })
+          .opacity(Math.min(0.55, Math.abs(this.xf('cur').angle) / 180))
+      }
     }
     .width(this.pageW())
     .height(this.pageH())
@@ -808,13 +1162,20 @@ export struct ReaderContent {
 
   @Builder
   otherLayer() {
-    Column() {
+    Stack({ alignContent: Alignment.TopStart }) {
       if (this.other) {
         Image(this.other)
           .width(this.pageW())
           .height(this.pageH())
           .interpolation(ImageInterpolation.None)
           .draggable(false)
+      }
+      if (this.xf('other').flip) {
+        Column()
+          .width('100%')
+          .height('100%')
+          .linearGradient({ angle: 90, colors: [[Color.Transparent, 0.45], [Colors.scrim40, 1]] })
+          .opacity(Math.min(0.35, Math.abs(this.xf('other').angle) / 180))
       }
     }
     .width(this.pageW())
@@ -825,34 +1186,487 @@ export struct ReaderContent {
     .visibility(this.xf('other').show ? Visibility.Visible : Visibility.Hidden)
   }
 
+  private gpuTopPad(): number {
+    return Math.max(0, Math.min(this.topPadVp, 36));
+  }
+
+  private gpuBotPad(): number {
+    return Math.max(0, Math.min(this.bottomPadVp, 36));
+  }
+
+  @Builder
+  gpuCurlLayer() {
+    XComponent({
+      id: 'prism_curl_surface',
+      type: XComponentType.SURFACE,
+      libraryname: 'prismreader',
+      controller: this.curlController
+    })
+      .width(this.contentW())
+      .height(this.pageH() + this.gpuTopPad() + this.gpuBotPad())
+      .position({ x: this.pageLeft(), y: this.topPadVp - this.gpuTopPad() })
+      .onLoad((): void => {
+        this.gpuCurlReady = true;
+      })
+      .onDestroy((): void => {
+        this.gpuCurlReady = false;
+      })
+      .visibility(this.gpuCurlActive ? Visibility.Visible : Visibility.Hidden)
+      .zIndex(20)
+      .hitTestBehavior(HitTestMode.None)
+  }
+
+  private async waitGpuSurface(): Promise<boolean> {
+    if (this.gpuCurlReady) return true;
+    for (let i = 0; i < 30; i++) {
+      if (this.gpuCurlReady) return true;
+      await this.sleep(16);
+    }
+    return this.gpuCurlReady;
+  }
+
+  private async pixelsOf(pm: image.PixelMap): Promise<ArrayBuffer | null> {
+    try {
+      const info = pm.getImageInfoSync();
+      const buf = new ArrayBuffer(info.stride * info.size.height);
+      await pm.readPixelsToBuffer(buf);
+      return buf;
+    } catch (e) {
+      log('read pixels failed', e as Error);
+      return null;
+    }
+  }
+
+  /** 生成与当前阅读主题纸色一致的空白页像素缓冲（用于全书末页单页落空时兜底）。 */
+  private blankPaperBuffer(width: number, height: number, stride: number, isBgra: boolean): ArrayBuffer {
+    const buf = new ArrayBuffer(stride * height);
+    const bytes = new Uint8Array(buf);
+    const rgb = hexToRgb(this.theme().paper);
+    const b0 = isBgra ? rgb[2] : rgb[0];
+    const b1 = rgb[1];
+    const b2 = isBgra ? rgb[0] : rgb[2];
+    for (let y = 0; y < height; y++) {
+      const row = y * stride;
+      for (let x = 0; x < width; x++) {
+        const off = row + x * 4;
+        bytes[off] = b0;
+        bytes[off + 1] = b1;
+        bytes[off + 2] = b2;
+        bytes[off + 3] = 255;
+      }
+    }
+    return buf;
+  }
+
+  /** 为 GPU 32 切片柔性 3D 翻页准备 4 张页面纹理并上传。 */
+  private async prepareGpuFlip(backward: boolean): Promise<boolean> {
+    const s = this.session;
+    const singlePage = this.cols <= 1;
+    if (!this.cur) return false;
+
+    const info = this.cur.getImageInfoSync();
+    const w = info.size.width;
+    const h = info.size.height;
+    const stride = info.stride;
+    const isBgra = info.pixelFormat === image.PixelMapFormat.BGRA_8888;
+    const rgb = hexToRgb(this.theme().paper);
+    const paperR = rgb[0] / 255;
+    const paperG = rgb[1] / 255;
+    const paperB = rgb[2] / 255;
+
+    let leftBuf: ArrayBuffer | null = null;
+    let rightBuf: ArrayBuffer | null = null;
+    let frontBuf: ArrayBuffer | null = null;
+    let backBuf: ArrayBuffer | null = null;
+
+    if (singlePage) {
+      const targetRef = s.relativeRef(backward ? -1 : 1);
+      if (!targetRef) return false;
+      const targetPm = s.bitmap(targetRef);
+      if (!targetPm) return false;
+      const curBuf = await this.pixelsOf(this.cur);
+      const targetBuf = await this.pixelsOf(targetPm);
+      if (!curBuf || !targetBuf) return false;
+      leftBuf = curBuf;
+      if (backward) {
+        rightBuf = curBuf;
+        frontBuf = targetBuf;
+        backBuf = targetBuf;
+      } else {
+        rightBuf = targetBuf;
+        frontBuf = curBuf;
+        backBuf = curBuf;
+      }
+    } else {
+      if (!backward) {
+        if (!this.right) return false;
+        const backRef = s.relativeRef(2);
+        if (!backRef) return false;
+        const backPm = s.bitmap(backRef, 'left');
+        if (!backPm) return false;
+        const underRef = s.relativeRef(3);
+        const underPm = underRef ? s.bitmap(underRef, 'right') : null;
+
+        leftBuf = await this.pixelsOf(this.cur);
+        frontBuf = await this.pixelsOf(this.right);
+        backBuf = await this.pixelsOf(backPm);
+        rightBuf = underPm ? await this.pixelsOf(underPm) : this.blankPaperBuffer(w, h, stride, isBgra);
+      } else {
+        const underRef = s.relativeRef(-2);
+        const prevRightRef = s.relativeRef(-1);
+        if (!underRef || !prevRightRef) return false;
+        const underPm = s.bitmap(underRef, 'left');
+        const prevRightPm = s.bitmap(prevRightRef, 'right');
+        if (!underPm || !prevRightPm) return false;
+
+        leftBuf = await this.pixelsOf(underPm);
+        rightBuf = this.right ? await this.pixelsOf(this.right) : this.blankPaperBuffer(w, h, stride, isBgra);
+        frontBuf = await this.pixelsOf(prevRightPm);
+        backBuf = await this.pixelsOf(this.cur);
+      }
+    }
+
+    if (!leftBuf || !rightBuf || !frontBuf || !backBuf) return false;
+    const ready = await this.waitGpuSurface();
+    if (!ready) return false;
+
+    const totalH = Math.max(1, this.pageH() + this.gpuTopPad() + this.gpuBotPad());
+    const topPadFrac = this.gpuTopPad() / totalH;
+    const botPadFrac = this.gpuBotPad() / totalH;
+
+    const ok = prismNative.uploadPageCurl(
+      leftBuf, rightBuf, frontBuf, backBuf,
+      w, h, stride, singlePage, this.theme().dark, isBgra,
+      paperR, paperG, paperB, topPadFrac, botPadFrac
+    );
+    return ok;
+  }
+
+  /** 执行 GPU 柔性 3D 翻页动画（硬件 VSync 锁帧 + 三次缓出 + 落定阻尼余振波浪）。 */
+  private async animateGpuFlip(shouldComplete: boolean, speed: number): Promise<void> {
+    this.stopGpuSync();
+    this.gpuAnimating = true;
+    const backward = this.gpuBackward;
+    const startProg = this.gpuProgress;
+    const targetProg = shouldComplete ? 1 : 0;
+    const touchY = this.gpuTouchYNorm;
+    const speedBoost = Math.min(180, Math.max(0, speed) * 80);
+    const duration = shouldComplete
+      ? Math.max(400, Math.round(640 - speedBoost))
+      : Math.max(240, Math.round(380 - speedBoost * 0.4));
+    const settleSign = (!backward ? -1 : 1) * (shouldComplete ? 1 : -1);
+
+    if (shouldComplete) {
+      PageTurnFeedback.play(this.getUIContext().getHostContext() as common.UIAbilityContext);
+    }
+
+    const startTime = Date.now();
+    await new Promise<void>((resolve: () => void): void => {
+      let finished = false;
+      const done = (): void => {
+        if (finished) return;
+        finished = true;
+        this.stopGpuSync();
+        resolve();
+      };
+      const stepFrame = (): void => {
+        if (finished) return;
+        const t = Math.min(1, (Date.now() - startTime) / duration);
+        const mainT = Math.min(1, t / 0.78);
+        const ease = 1 - Math.pow(1 - mainT, 3);
+        const currentProg = startProg + (targetProg - startProg) * ease;
+
+        let settleWave = 0;
+        if (t > 0.65) {
+          const tailT = (t - 0.65) / 0.35;
+          settleWave = settleSign * Math.sin(tailT * Math.PI * 2) * Math.exp(-tailT * 2.6);
+        }
+
+        this.gpuProgress = currentProg;
+        prismNative.setCurlState(currentProg, settleWave, backward, touchY);
+        if (t >= 1) {
+          done();
+        }
+      };
+
+      try {
+        const sync = displaySync.create();
+        sync.setExpectedFrameRateRange({ expected: 120, min: 60, max: 120 });
+        sync.on('frame', (_info: displaySync.IntervalInfo): void => {
+          stepFrame();
+        });
+        this.gpuAnimSync = sync;
+        sync.start();
+      } catch (_e) {
+        // 回退定时驱动（如预览器不支持 displaySync）
+        const fallback = setInterval((): void => {
+          stepFrame();
+          if (finished) clearInterval(fallback);
+        }, 16);
+      }
+    });
+
+    if (shouldComplete) {
+      const changed = await this.session.step(backward ? -this.stepSize() : this.stepSize());
+      await this.sleep(16);
+      if (!changed) {
+        this.onToast(backward ? '已经是第一页了' : '已经是最后一页了');
+      }
+    }
+    this.gpuCurlActive = false;
+    this.gpuPrepared = false;
+    this.gpuAnimating = false;
+    this.gpuProgress = 0;
+  }
+
+  /** 点按 / 轻扫触发的一次性 GPU 柔性 3D 翻页。 */
+  private async runGpuFlip(backward: boolean, speed: number): Promise<boolean> {
+    if (this.gpuAnimating || this.gpuDragging || this.gpuPreparing) return false;
+    this.gpuPreparing = true;
+    this.gpuBackward = backward;
+    this.gpuProgress = 0.01;
+    this.gpuTouchYNorm = 0.55;
+    const ok = await this.prepareGpuFlip(backward);
+    this.gpuPreparing = false;
+    if (!ok) return false;
+    this.gpuPrepared = true;
+    this.gpuCurlActive = true;
+    prismNative.setCurlState(0.01, 0, backward, this.gpuTouchYNorm);
+    await this.animateGpuFlip(true, speed);
+    return true;
+  }
+
+  /** 实时跟手拖动翻页（双页对开 & 单页仿真翻页共用）。 */
+  private handleGpuDragMove(dx: number, touchYVp: number): void {
+    if (this.gpuAnimating) return;
+    const h = Math.max(1, this.pageH());
+    const relY = ((touchYVp - this.topPadVp) / h) * 2 - 1;
+    this.gpuTouchYNorm = Math.max(-0.85, Math.min(0.85, relY));
+
+    if (!this.gpuDragging) {
+      if (Math.abs(dx) < DRAG_SLOP) return;
+      const backward = dx > 0;
+      if (backward && !this.session.relativeRef(-this.stepSize()) && !this.session.relativeRef(-1)) {
+        return;
+      }
+      if (!backward && !this.session.relativeRef(this.stepSize()) && !this.session.relativeRef(1)) {
+        return;
+      }
+      this.gpuDragging = true;
+      this.gpuBackward = backward;
+      this.gpuPrepared = false;
+      this.gpuPreparing = true;
+      this.gpuProgress = 0.01;
+      const seq = ++this.gpuDragSeq;
+      this.prepareGpuFlip(backward).then((ok: boolean): void => {
+        if (seq !== this.gpuDragSeq) return;
+        this.gpuPreparing = false;
+        if (!ok) {
+          this.gpuDragging = false;
+          this.gpuCurlActive = false;
+          return;
+        }
+        this.gpuPrepared = true;
+        this.gpuCurlActive = true;
+        prismNative.setCurlState(this.gpuProgress, 0, this.gpuBackward, this.gpuTouchYNorm);
+      }).catch((): void => {
+        if (seq !== this.gpuDragSeq) return;
+        this.gpuPreparing = false;
+        this.gpuDragging = false;
+        this.gpuCurlActive = false;
+      });
+    }
+
+    const span = Math.max(120, this.contentW() * 0.78);
+    const raw = this.gpuBackward ? (dx / span) : (-dx / span);
+    this.gpuProgress = Math.max(0.01, Math.min(0.99, raw));
+    if (this.gpuPrepared) {
+      prismNative.setCurlState(this.gpuProgress, 0, this.gpuBackward, this.gpuTouchYNorm);
+    }
+  }
+
+  private handleGpuDragEnd(dx: number): void {
+    this.gpuDragging = false;
+    const seq = this.gpuDragSeq;
+    const forward = !this.gpuBackward;
+    const sameDir = forward ? this.dragVelocity < 0 : this.dragVelocity > 0;
+    const fast = sameDir && Math.abs(this.dragVelocity) > 0.35;
+    const shouldComplete = this.gpuProgress > 0.30 || fast;
+    const speed = Math.abs(this.dragVelocity);
+
+    if (this.gpuPrepared) {
+      this.animateGpuFlip(shouldComplete, speed).catch((): void => {});
+    } else if (this.gpuPreparing) {
+      // 纹理仍在异步读取：如果用户快速划过，直接取消本次准备并退回一次性翻页
+      this.gpuDragSeq = seq + 1;
+      this.gpuPreparing = false;
+      this.gpuCurlActive = false;
+      if (shouldComplete || Math.abs(dx) > 40) {
+        this.turnBy(forward ? 1 : -1, speed).catch((): void => {});
+      }
+    }
+  }
+
+  private handleGpuDragCancel(): void {
+    this.gpuDragging = false;
+    this.gpuDragSeq++;
+    this.gpuPreparing = false;
+    if (this.gpuPrepared) {
+      this.animateGpuFlip(false, 0.3).catch((): void => {});
+    } else {
+      this.gpuCurlActive = false;
+      this.gpuPrepared = false;
+    }
+  }
+
+  private canTurnPrev(): boolean {
+    return this.session.pageIndex > 0 || this.session.chapterIndex > 0;
+  }
+
+  private canTurnNext(): boolean {
+    const s = this.session;
+    return s.pageIndex + this.stepSize() < s.pageCount || s.chapterIndex + 1 < s.chapterCount;
+  }
+
+  /** 左下 / 右下柔性贝塞尔卷角提示（复刻 HTML corner-peel）。 */
+  @Builder
+  cornerHint(side: string) {
+    if ((side === 'left' && this.canTurnPrev()) || (side === 'right' && this.canTurnNext())) {
+      Stack() {
+        // 下方露出的下一页底色三角
+        Path()
+          .width(56)
+          .height(56)
+          .commands(side === 'right' ? 'M 56 5 L 56 56 L 5 56 Z' : 'M 0 5 L 0 56 L 51 56 Z')
+          .fill(this.theme().paper)
+        // 卷角下方折痕阴影
+        Path()
+          .width(56)
+          .height(56)
+          .commands(side === 'right' ? 'M 56 5 L 56 56 L 5 56 Z' : 'M 0 5 L 0 56 L 51 56 Z')
+          .fill(Colors.scrim20)
+        // 柔性贝塞尔卷起纸背
+        Path()
+          .width(56)
+          .height(56)
+          .commands(side === 'right'
+            ? 'M 56 5 C 40 12, 25 15, 12 12 C 15 25, 12 40, 5 56 Q 32 32, 56 5 Z'
+            : 'M 0 5 C 16 12, 31 15, 44 12 C 41 25, 44 40, 51 56 Q 24 32, 0 5 Z')
+          .fill(this.theme().bar)
+          .stroke(this.theme().line)
+          .strokeWidth(0.7)
+          .shadow({ radius: 7, color: Colors.scrim33, offsetX: side === 'right' ? -3 : 3, offsetY: -3 })
+      }
+      .width(56)
+      .height(56)
+      .position({ x: side === 'right' ? this.contentW() - 56 : 0, y: this.pageH() - 56 })
+      .scale({
+        x: side === 'right' ? this.peelRight : this.peelLeft,
+        y: side === 'right' ? this.peelRight : this.peelLeft,
+        centerX: side === 'right' ? '100%' : '0%',
+        centerY: '100%'
+      })
+      .opacity(side === 'right' ? this.peelRight : this.peelLeft)
+      .onHover((on: boolean): void => {
+        if (this.gpuCurlActive || this.gpuAnimating || this.gpuDragging) return;
+        this.getUIContext().animateTo({ duration: 200, curve: Curve.EaseOut }, (): void => {
+          if (side === 'right') this.peelRight = on ? 1 : 0;
+          else this.peelLeft = on ? 1 : 0;
+        });
+      })
+      .onClick((): void => {
+        if (side === 'right') this.peelRight = 0;
+        else this.peelLeft = 0;
+        this.turnBy(side === 'right' ? 1 : -1, 0.8).catch((): void => {});
+      })
+      .zIndex(10)
+      .hitTestBehavior(HitTestMode.Transparent)
+    }
+  }
+
   @Builder
   pagedArea() {
     Stack({ alignContent: Alignment.TopStart }) {
       if (this.cols > 1) {
-        // 双页对开：左页 + 中缝 + 右页。本章只剩一页时居中单页，不让右半屏空着。
+        // 双页对开：无缝拼接左页 + 右页，由中缝渐变阴影与内折暗角呈现真实书本立体感
         if (this.right) {
           Row() {
             Column() {
-              this.curImage()
+              if (this.flippingBack && this.flipUnderLeft) {
+                Image(this.flipUnderLeft)
+                  .width(this.pageW())
+                  .height(this.pageH())
+                  .interpolation(ImageInterpolation.None)
+                  .draggable(false)
+              } else {
+                this.curImage()
+              }
             }
             .width(this.pageW())
             .height(this.pageH())
             Column() {
-              Column()
-                .width(0.6)
-                .height('100%')
-                .backgroundColor(this.theme().line)
-            }
-            .width(32)
-            .height(this.pageH())
-            .justifyContent(FlexAlign.Center)
-            Column() {
-              this.rightImage()
+              if (this.flippingSpread && this.flipUnder) {
+                Image(this.flipUnder)
+                  .width(this.pageW())
+                  .height(this.pageH())
+                  .interpolation(ImageInterpolation.None)
+                  .draggable(false)
+              } else {
+                this.rightImage()
+              }
             }
             .width(this.pageW())
             .height(this.pageH())
           }
+          if (!this.flippingSpread && !this.flippingBack && !this.gpuCurlActive) {
+            this.cornerHint('left')
+            this.cornerHint('right')
+          }
+          // 回退 3D 翻折投射阴影
+          if (this.flipShadowLeft > 0.01) {
+            Column()
+              .width(this.pageW())
+              .height(this.pageH())
+              .linearGradient({ angle: 90, colors: [[Color.Transparent, 0.35], [Colors.scrim40, 1]] })
+              .opacity(this.flipShadowLeft)
+              .position({ x: 0, y: 0 })
+              .zIndex(6)
+              .hitTestBehavior(HitTestMode.None)
+          }
+          if (this.flipShadowRight > 0.01) {
+            Column()
+              .width(this.pageW())
+              .height(this.pageH())
+              .linearGradient({ angle: 270, colors: [[Color.Transparent, 0.35], [Colors.scrim40, 1]] })
+              .opacity(this.flipShadowRight)
+              .position({ x: this.pageW(), y: 0 })
+              .zIndex(6)
+              .hitTestBehavior(HitTestMode.None)
+          }
+          if (this.flippingSpread && this.flipFrom) {
+            Image(this.flipFrom)
+              .width(this.pageW())
+              .height(this.pageH())
+              .interpolation(ImageInterpolation.None)
+              .draggable(false)
+              .position({ x: this.pageW(), y: 0 })
+              .rotate({ x: 0, y: 1, z: 0, angle: this.flipAngle, centerX: 0, centerY: '50%', perspective: 1000 })
+              .shadow({ radius: 18, color: Colors.scrim33, offsetX: -6, offsetY: 0 })
+              .zIndex(8)
+          }
+          if (this.flippingBack && this.flipFromLeft) {
+            Image(this.flipFromLeft)
+              .width(this.pageW())
+              .height(this.pageH())
+              .interpolation(ImageInterpolation.None)
+              .draggable(false)
+              .position({ x: 0, y: 0 })
+              .rotate({ x: 0, y: 1, z: 0, angle: this.flipBackAngle, centerX: '100%', centerY: '50%', perspective: 1000 })
+              .shadow({ radius: 18, color: Colors.scrim33, offsetX: 6, offsetY: 0 })
+              .zIndex(8)
+          }
         } else {
+          // 本章只剩单页（如卷扉页/末页）：保持在左页对齐，右页自然留白，与真实实体书和 GPU 翻页完全一致
           Row() {
             Column() {
               this.curImage()
@@ -861,10 +1675,10 @@ export struct ReaderContent {
             .height(this.pageH())
           }
           .width('100%')
-          .justifyContent(FlexAlign.Center)
+          .justifyContent(FlexAlign.Start)
         }
       } else if (this.cur || this.other) {
-        if (topLayer(this.turning, this.mode()) === 'cur') {
+        if (topLayer(this.turning, this.programmatic ? 'curl' : this.mode()) === 'cur') {
           this.otherLayer()
           this.curLayer()
         } else {
@@ -884,6 +1698,10 @@ export struct ReaderContent {
     .width(this.contentW())
     .height(this.pageH())
     .clip(true)
+    .opacity(this.pageFade)
+    .scale({ x: this.pageScale, y: this.pageScale })
+    .translate({ x: this.pageShift })
+    .rotate({ x: 0, y: 1, z: 0, angle: this.pageTilt, centerX: '50%', centerY: '50%', perspective: 1200 })
     .margin({ top: this.topPadVp, left: this.pageLeft() })
   }
 
@@ -924,6 +1742,11 @@ export struct ReaderContent {
         this.pagedArea()
       }
 
+      // 常驻 GPU 柔性 3D 翻页 Surface：置于根容器以获得上下 3D 拱起溢出空间
+      if (this.ready && this.useGpuCurl()) {
+        this.gpuCurlLayer()
+      }
+
       // 选区高亮层
       if (this.selActive) {
         Canvas(this.overlayCtx)
@@ -935,8 +1758,8 @@ export struct ReaderContent {
             this.overlayReady = true;
             this.drawOverlay();
           })
-        this.selectionHandle(this.handleA, 'a')
-        this.selectionHandle(this.handleB, 'b')
+        this.selectionHandleA()
+        this.selectionHandleB()
       }
 
       // 选区操作条 / 已有划线的操作条
@@ -952,7 +1775,7 @@ export struct ReaderContent {
         .width('100%')
         .height('100%')
         .justifyContent(FlexAlign.Center)
-        .backgroundColor('#66000000')
+        .backgroundColor(Colors.scrim40)
         .onClick((): void => {})
         .zIndex(20)
       }
@@ -986,11 +1809,11 @@ export struct ReaderContent {
     .borderRadius(12)
     .backgroundColor(this.theme().bar)
     .border({ width: 0.8, color: this.theme().line })
-    .shadow({ radius: 16, color: '#33000000', offsetY: 4 })
+    .shadow({ radius: 16, color: Colors.scrim20, offsetY: 4 })
     .position({
       x: Math.max(12, Math.min(this.viewW - 342, this.viewW / 2 - 171)),
       y: this.selActive
-        ? (this.selAbove ? Math.max(this.topPadVp + 4, this.handleA.y + this.topPadVp - 58) : this.handleB.y + this.topPadVp + 16)
+        ? (this.selAbove ? Math.max(this.topPadVp + 4, this.handleA.y + this.topPadVp - 84) : this.handleB.y + this.topPadVp + 38)
         : this.topPadVp + 8
     })
     .zIndex(10)
@@ -1017,7 +1840,7 @@ export struct ReaderContent {
           .maxLines(2)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
-      TextArea({ text: this.noteDraft, placeholder: '写下你的想法…' })
+      TextArea({ text: this.noteDraft, placeholder: '写下你的想法…', controller: this.noteCtrl })
         .fontSize(15)
         .height(120)
         .backgroundColor(this.theme().paper)
@@ -1025,6 +1848,7 @@ export struct ReaderContent {
         .placeholderColor(this.theme().sub)
         .onChange((v: string): void => {
           this.noteDraft = v;
+          this.noteCtrl.caretPosition(v.length);
         })
       Row({ space: 12 }) {
         Button('取消')
@@ -1044,7 +1868,7 @@ export struct ReaderContent {
           .fontSize(14)
           .fontWeight(FontWeight.Medium)
           .fontColor(Color.White)
-          .backgroundColor(this.theme().dark ? '#3B6FD9' : '#2563EB')
+          .backgroundColor(this.theme().dark ? Colors.bluePressed : Colors.blue)
           .borderRadius(10)
           .onClick((): void => {
             this.saveNote().catch((e: Error): void => log('saveNote failed', e));

@@ -14,7 +14,7 @@
     "pages": "$profile:main_pages",
     "requestPermissions": [
       {
-        // 仅华为应用内支付（Pro 买断 / 恢复购买）联网；阅读全程离线
+        // 订阅抓取与华为应用内支付联网；导入的本地书籍阅读不联网
         "name": "ohos.permission.INTERNET"
       },
       {
@@ -24,6 +24,10 @@
       {
         // 长按划词时轻振一下，作为选中反馈
         "name": "ohos.permission.VIBRATE"
+      },
+      {
+        // 朗读退出阅读器 / 切后台后继续，和音乐播放器一样
+        "name": "ohos.permission.KEEP_BACKGROUND_RUNNING"
       }
     ],
     "abilities": [
@@ -42,6 +46,10 @@
           "split",
           "floating"
         ],
+        // 听书在后台继续播放（配合 AVSession 播控）
+        "backgroundModes": [
+          "audioPlayback"
+        ],
         "skills": [
           {
             "entities": [
@@ -52,7 +60,7 @@
             ]
           },
           {
-            // 文件管理器「打开方式」：直接用棱镜阅读打开电子书
+            // 文件管理器「打开方式」：直接用棱镜阅读器打开电子书
             "actions": [
               "ohos.want.action.viewData"
             ],
@@ -87,6 +95,17 @@
       }
     ],
     "extensionAbilities": [
+      {
+        "name": "EntryFormAbility",
+        "srcEntry": "./ets/entryformability/EntryFormAbility.ets",
+        "label": "$string:widget_reading_name",
+        "description": "$string:widget_reading_desc",
+        "type": "form",
+        "exported": false,
+        "metadata": [
+          { "name": "ohos.extension.form", "resource": "$profile:form_config" }
+        ]
+      },
       {
         "name": "EntryBackupAbility",
         "srcEntry": "./ets/entrybackupability/EntryBackupAbility.ets",

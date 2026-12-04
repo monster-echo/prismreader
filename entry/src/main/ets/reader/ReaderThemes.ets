@@ -1,3 +1,4 @@
+import { Colors } from '../common/Colors';
 import { common2D } from '@kit.ArkGraphics2D';
 import { hexToRgb, rgbaHex } from '../book/ColorUtil';
 import { ReaderTheme } from '../common/Types';
@@ -13,10 +14,10 @@ export class ReaderThemes {
   static readonly DARK: string = 'dark';
 
   static readonly ALL: ReaderTheme[] = [
-    { id: 'white', name: '素白', paper: '#F9FAFB', ink: '#1A1D24', sub: '#525B6B', bar: '#FFFFFF', line: '#E5E7EB', dark: false },
-    { id: 'paper', name: '羊皮', paper: '#F4ECD8', ink: '#3B2F22', sub: '#6E5B45', bar: '#EFE4CA', line: '#DFD1B4', dark: false },
-    { id: 'green', name: '淡绿', paper: '#E3EFE4', ink: '#1E3324', sub: '#4A6652', bar: '#D7E7D9', line: '#C2D9C5', dark: false },
-    { id: 'dark', name: '夜间', paper: '#0D0F14', ink: '#C8CDD6', sub: '#868E9E', bar: '#151822', line: '#242938', dark: true }
+    { id: 'white', name: '素白', paper: Colors.paperWhite, ink: Colors.inkDeep, sub: Colors.slate450, bar: Colors.white, line: Colors.line, dark: false },
+    { id: 'paper', name: '羊皮', paper: Colors.parchment, ink: Colors.parchmentInk, sub: Colors.parchmentSub, bar: Colors.parchmentBar, line: Colors.parchmentLine, dark: false },
+    { id: 'green', name: '淡绿', paper: Colors.greenPaper, ink: Colors.greenInk, sub: Colors.greenSub, bar: Colors.greenBar, line: Colors.greenLine, dark: false },
+    { id: 'dark', name: '夜间', paper: Colors.nightPaper, ink: Colors.slate200, sub: Colors.slate350, bar: Colors.nightBar, line: Colors.nightLine, dark: true }
   ];
 
 
@@ -29,7 +30,7 @@ export class ReaderThemes {
 
   /** 选中 / 高亮等强调色：浅色纸用棱镜蓝，深色纸用亮一点的蓝。 */
   static accent(theme: ReaderTheme): string {
-    return theme.dark ? '#7FA8F8' : '#2563EB';
+    return theme.dark ? Colors.blueSoft : Colors.blueStrong;
   }
 
   /** 划线底色（带透明度，叠加在文字下面）。 */
@@ -39,10 +40,10 @@ export class ReaderThemes {
 
   /** 划线四色的基色（UI 上的色点、绘制时的底色都取这里）。 */
   static markSwatch(colorId: string): string {
-    if (colorId === 'green') return '#5FBF7A';
-    if (colorId === 'blue') return '#5B9BF5';
-    if (colorId === 'pink') return '#EE7FA4';
-    return '#F2C14E';
+    if (colorId === 'green') return Colors.markGreen;
+    if (colorId === 'blue') return Colors.blueMuted;
+    if (colorId === 'pink') return Colors.markPink;
+    return Colors.markYellow;
   }
 
   /** 划线四色，固定顺序。 */

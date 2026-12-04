@@ -12,6 +12,8 @@ export interface EpubMetadata {
   description: string;
   language: string;
   publisher: string;
+  /** dc:subject，EPUB 的内容分类 */
+  subjects: string[];
 }
 
 export interface SpineItem {
@@ -73,14 +75,21 @@ function firstText(root: XmlNode | null, name: string): string {
 export function parseOpf(xml: string): EpubPackage | null {
   const root = parseXml(xml);
   if (!root || !findNode(root, 'spine')) return null;
+  const rawSubjects: string[] = [];
+  const subjectNodes = findNodes(root, 'subject');
+  for (let i = 0; i < subjectNodes.length; i++) {
+    const text = innerText(subjectNodes[i]).replace(/\s+/g, ' ').trim();
+    if (text) rawSubjects.push(text);
+  }
   const metadata: EpubMetadata = {
-    title: firstText(root, 'title'),
+    title: firstText(root, 'title') || '未命名',
     author: firstText(root, 'creator'),
     description: firstText(root, 'description'),
     language: firstText(root, 'language'),
-    publisher: firstText(root, 'publisher')
+    publisher: firstText(root, 'publisher'),
+    subjects: rawSubjects
   };
-  // 标题缺失时保持空串：导入层会回落到文件名（见 BookImporter），不要在这里写死「未命名」
+  // 缺失标题统一成「未命名」，导入层会再用文件名兜底
 
   const metaCover = findNodes(root, 'meta').filter((n: XmlNode): boolean => attr(n, 'name') === 'cover');
   const coverId = metaCover.length > 0 ? attr(metaCover[0], 'content') : '';
@@ -270,7 +279,7 @@ function parseNavPoints(parent: XmlNode, baseDir: string): TocEntry[] {
   for (let i = 0; i < parent.children.length; i++) {
     const np = parent.children[i];
     if (np.name !== 'navpoint') continue;
-    const label = findNode(np, 'navLabel');
+    const label = findNode(np, 'navlabel');
     const content = findNode(np, 'content');
     const entry: TocEntry = {
       title: label ? innerText(label) : '未命名',

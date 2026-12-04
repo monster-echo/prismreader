@@ -4,10 +4,10 @@ export class AppConstants {
   static readonly BUNDLE_NAME: string = 'tech.zhongbei.prismreader';
   static readonly DB_NAME: string = 'prism_reader.db';
   static readonly PREFS_NAME: string = 'prism_reader_prefs';
-  static readonly APP_LABEL: string = '棱镜阅读';
+  static readonly APP_LABEL: string = '棱镜阅读器';
   static readonly APP_LABEL_EN: string = 'Prism Reader';
 
-  /** 随包内置的唯一一本示例书：原创《棱镜阅读使用指南》，不预置任何有版权争议的内容。 */
+  /** 随包内置的唯一一本示例书：原创《棱镜阅读器使用指南》，不预置任何有版权争议的内容。 */
   static readonly GUIDE_BOOK_RAWFILE: string = 'books/prism_reader_guide.epub';
   static readonly GUIDE_BOOK_ID: string = 'guide_prism_reader';
 
@@ -28,7 +28,7 @@ export class AppConstants {
 
   /** 合规联系邮箱（AGC / 隐私政策 / 用户协议统一使用）。 */
   static readonly SUPPORT_EMAIL: string = 'hello@zhongbei.tech';
-  static readonly POLICY_UPDATED_DATE: string = '2026年11月28日';
+  static readonly POLICY_UPDATED_DATE: string = '2026年11月30日';
   static readonly STORE_DETAIL_URL: string =
     'store://appgallery.huawei.com/app/detail?id=tech.zhongbei.prismreader';
 }

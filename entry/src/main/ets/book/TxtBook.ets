@@ -43,6 +43,14 @@ export interface TxtIndexResult {
  *
  * @Concurrent 函数只能使用 import 进来的符号与自己的局部变量，所以常量 / 工具函数都在 TxtCodec / TxtDetector 里。
  */
+/** 纯文本里偶尔夹带 Gutenberg 导出的 <poem> / <br> 标签，按文本处理，不把标签画给读者。 */
+function stripSimpleTags(line: string): string {
+  return line
+    .replace(/<\/?poem\s*>/gi, '')
+    .replace(/<br\s*\/?>/gi, '')
+    .replace(/<\/?p\s*>/gi, '');
+}
+
 @Concurrent
 function buildTxtIndexTask(path: string, outPath: string): Promise<TxtIndexResult> {
   return new Promise<TxtIndexResult>((resolve: (value: TxtIndexResult) => void) => {
@@ -187,7 +195,7 @@ function buildTxtIndexTask(path: string, outPath: string): Promise<TxtIndexResul
  * 索引（章节标题 + 字节范围 + 编码）建好后在 cacheDir/txt/<id>.json。
  */
 export class TxtBook implements TextBookSource {
-  info: BookInfo = { title: '', author: '', description: '' };
+  info: BookInfo = { title: '', author: '', description: '', subjects: [] };
   sections: SectionRef[] = [];
   toc: TocEntry[] = [];
   weights: number[] = [];
@@ -208,7 +216,7 @@ export class TxtBook implements TextBookSource {
     const book = new TxtBook();
     book.dataPath = dataPath;
     book.index = index;
-    book.info = { title: title, author: author, description: '' };
+    book.info = { title: title, author: author, description: '', subjects: [] };
     book.rebuildSections();
     return book;
   }
@@ -225,7 +233,7 @@ export class TxtBook implements TextBookSource {
     book.dataPath = dataPath;
     const chapter: TxtChapter = { title: title, start: 0, end: size, cont: false };
     book.index = { encoding: 'utf-8', hardWrapped: false, preambleEnd: 0, chapters: [chapter], size: size };
-    book.info = { title: title, author: author, description: '' };
+    book.info = { title: title, author: author, description: '', subjects: [] };
     book.rebuildSections();
     return book;
   }
@@ -270,7 +278,7 @@ export class TxtBook implements TextBookSource {
         const book = new TxtBook();
         book.dataPath = dataPath;
         book.index = { encoding: encoding, hardWrapped: false, preambleEnd: 0, chapters: chapters, size: size };
-        book.info = { title: title, author: author, description: '' };
+        book.info = { title: title, author: author, description: '', subjects: [] };
         book.rebuildSections();
         return book;
       } finally {
@@ -374,7 +382,8 @@ export class TxtBook implements TextBookSource {
       } as Block);
     }
     for (let i = 0; i < paragraphs.length; i++) {
-      blocks.push({ kind: 'text', start: 0, text: paragraphs[i], style: defaultStyle('para'), runs: [], anchor: '' } as Block);
+      const plain = stripSimpleTags(paragraphs[i]);
+      blocks.push({ kind: 'text', start: 0, text: plain, style: defaultStyle('para'), runs: [], anchor: '' } as Block);
     }
     const flat = flattenBlocks(blocks);
     const section: SectionContent = { index: 0, title: title, blocks: blocks, textLength: flat.length };

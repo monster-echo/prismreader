@@ -1,3 +1,4 @@
+import { Colors } from '../common/Colors';
 import { common } from '@kit.AbilityKit';
 import { AnnotationRecord, BookRecord, dayKey, formatDate, formatDuration } from '../book/Model';
 import { AppStore } from '../services/AppStore';
@@ -5,6 +6,7 @@ import { ThemeManager } from '../common/ThemeManager';
 import { NotesExportService } from '../services/NotesExportService';
 import { EmptyHint, ProTag } from '../components/AppWidgets';
 import { ReaderThemes } from '../reader/ReaderThemes';
+import { FeedStore } from '../feeds/FeedStore';
 
 interface BookNotes {
   book: BookRecord;
@@ -53,12 +55,45 @@ export struct NotesPage {
     return out;
   }
 
+  /** 订阅文章的笔记没有 book 记录，用文章元信息拼一个只读的伪书，保证笔记可见、可跳回。 */
+  private feedBook(id: string): BookRecord | null {
+    if (id.indexOf('feed:') !== 0) return null;
+    const feeds = FeedStore.getInstance();
+    const item = feeds.findItem(id.substring(5));
+    if (!item) return null;
+    const feed = feeds.findFeed(item.feedId);
+    return {
+      id: id,
+      title: item.title,
+      author: item.author || (feed ? feed.title : '订阅'),
+      format: 'txt',
+      uri: '',
+      localPath: '',
+      fileHash: '',
+      fileSize: 0,
+      coverPath: '',
+      description: feed ? feed.title : '',
+      subjects: ['订阅'],
+      groupIds: [],
+      progress: item.progress,
+      locator: { chapter: 0, start: item.position, page: 0, excerpt: '' },
+      chapterTitle: '',
+      totalReadMs: 0,
+      lastReadAt: item.fetchedAt,
+      addedAt: item.fetchedAt,
+      finished: false,
+      fromFolder: false,
+      missing: false
+    };
+  }
+
   private groups(): BookNotes[] {
     const marks = this.allMarks();
     const map: Map<string, BookNotes> = new Map();
     for (let i = 0; i < marks.length; i++) {
       const a = marks[i];
-      const book = this.store.findBook(a.bookId);
+      let book: BookRecord | null = this.store.findBook(a.bookId) || null;
+      if (!book) book = this.feedBook(a.bookId);
       if (!book) continue;
       let group = map.get(a.bookId);
       if (!group) {
@@ -153,11 +188,11 @@ export struct NotesPage {
   }
 
   private heatColor(ms: number): string {
-    if (ms <= 0) return ThemeManager.isEffectiveDark() ? '#20242E' : '#EDF0F4';
-    if (ms < 5 * 60000) return '#93C5FD';
-    if (ms < 15 * 60000) return '#60A5FA';
-    if (ms < 30 * 60000) return '#3B82F6';
-    return '#1D4ED8';
+    if (ms <= 0) return ThemeManager.isEffectiveDark() ? Colors.nightElevated : Colors.paperMuted;
+    if (ms < 5 * 60000) return Colors.blueLighter;
+    if (ms < 15 * 60000) return Colors.blueLight;
+    if (ms < 30 * 60000) return Colors.blueBright;
+    return Colors.blueStrong;
   }
 
   private weeks(): number[] {
@@ -181,9 +216,14 @@ export struct NotesPage {
         Search({ value: this.query, placeholder: '搜索摘录或批注' })
           .height(40)
           .layoutWeight(1)
-          .backgroundColor($r('app.color.bg_secondary'))
+          .backgroundColor($r('app.color.bg_elevated'))
+          .fontColor($r('app.color.text_primary'))
           .placeholderColor($r('app.color.text_muted'))
+          .placeholderFont({ size: 15 })
+          .searchIcon({ color: $r('app.color.text_muted'), size: 18 })
+          .caretStyle({ color: $r('app.color.accent_blue') })
           .textFont({ size: 15 })
+          .border({ width: 1, color: $r('app.color.field_border') })
           .onChange((v: string): void => {
             this.query = v;
           })
@@ -257,7 +297,7 @@ export struct NotesPage {
   colorChips() {
     Scroll() {
       Row({ space: 7 }) {
-        this.colorChip('all', '全部', '#E5E7EB')
+        this.colorChip('all', '全部', Colors.line)
         this.colorChip('yellow', '黄', ReaderThemes.markSwatch('yellow'))
         this.colorChip('green', '绿', ReaderThemes.markSwatch('green'))
         this.colorChip('blue', '蓝', ReaderThemes.markSwatch('blue'))
@@ -267,6 +307,7 @@ export struct NotesPage {
     }
     .scrollable(ScrollDirection.Horizontal)
     .scrollBar(BarState.Off)
+    .align(Alignment.TopStart)
     .width('100%')
     .margin({ top: 8 })
   }
@@ -286,7 +327,7 @@ export struct NotesPage {
     .height(32)
     .padding({ left: 12, right: 12 })
     .borderRadius(8)
-    .backgroundColor(this.color === id ? $r('app.color.text_primary') : $r('app.color.bg_secondary'))
+    .backgroundColor(this.color === id ? $r('app.color.accent_solid') : $r('app.color.bg_secondary'))
     .border({ width: 0.8, color: $r('app.color.border_subtle') })
     .onClick((): void => {
       this.color = id;
@@ -384,20 +425,30 @@ export struct NotesPage {
     Scroll() {
       Column() {
         if (this.totalMarks() === 0) {
-          EmptyHint({
-            icon: $r('sys.symbol.square_and_pencil'), title: '还没有划线',
-            body: '长按正文划线，批注会汇总在这里。',
-            actionLabel: '去书架', onAction: (): void => this.onGoShelf()
-          })
+          Column() {
+            EmptyHint({
+              icon: $r('sys.symbol.square_and_pencil'), title: '还没有划线',
+              body: '长按正文划线，批注会汇总在这里。',
+              actionLabel: '去书架', onAction: (): void => this.onGoShelf()
+            })
+          }
+          .width('100%')
+          .height('100%')
+          .justifyContent(FlexAlign.Center)
         } else if (this.groups().length === 0) {
-          EmptyHint({
-            icon: $r('sys.symbol.magnifyingglass'), title: '没有匹配的笔记',
-            body: '换个关键词或颜色。',
-            actionLabel: '清除筛选', onAction: (): void => {
-              this.query = '';
-              this.color = 'all';
-            }
-          })
+          Column() {
+            EmptyHint({
+              icon: $r('sys.symbol.magnifyingglass'), title: '没有匹配的笔记',
+              body: '换个关键词或颜色。',
+              actionLabel: '清除筛选', onAction: (): void => {
+                this.query = '';
+                this.color = 'all';
+              }
+            })
+          }
+          .width('100%')
+          .height('100%')
+          .justifyContent(FlexAlign.Center)
         } else {
           ForEach(this.groups(), (g: BookNotes) => {
             this.bookGroup(g)
@@ -460,11 +511,11 @@ export struct NotesPage {
               .fontColor($r('app.color.text_muted'))
               .textAlign(TextAlign.Center)
               .width('100%')
-            Button('解锁 Pro · ¥28')
+            Button('解锁 Pro')
               .height(40)
               .fontSize(14)
               .fontColor(Color.White)
-              .backgroundColor($r('app.color.accent_gold'))
+              .backgroundColor($r('app.color.accent_gold_solid'))
               .borderRadius(10)
               .onClick((): void => this.onOpenPro())
           }
@@ -508,10 +559,10 @@ export struct NotesPage {
               Text('少')
                 .fontSize(10)
                 .fontColor($r('app.color.text_muted'))
-              Column().width(10).height(10).borderRadius(2).backgroundColor('#93C5FD')
-              Column().width(10).height(10).borderRadius(2).backgroundColor('#60A5FA')
-              Column().width(10).height(10).borderRadius(2).backgroundColor('#3B82F6')
-              Column().width(10).height(10).borderRadius(2).backgroundColor('#1D4ED8')
+              Column().width(10).height(10).borderRadius(2).backgroundColor(Colors.blueLighter)
+              Column().width(10).height(10).borderRadius(2).backgroundColor(Colors.blueLight)
+              Column().width(10).height(10).borderRadius(2).backgroundColor(Colors.blueBright)
+              Column().width(10).height(10).borderRadius(2).backgroundColor(Colors.blueStrong)
               Text('多')
                 .fontSize(10)
                 .fontColor($r('app.color.text_muted'))
@@ -598,7 +649,7 @@ export struct NotesPage {
           .height(44)
           .fontSize(14)
           .fontColor(Color.White)
-          .backgroundColor($r('app.color.accent_gold'))
+          .backgroundColor($r('app.color.accent_gold_solid'))
           .borderRadius(10)
           .onClick((): void => {
             this.previewOpen = false;
@@ -634,9 +685,9 @@ export struct NotesPage {
     .height('100%')
     .backgroundColor($r('app.color.bg_primary'))
     .bindSheet($$this.previewOpen, this.exportSheet(), {
-      height: 520,
+      detents: [SheetSize.FIT_CONTENT, SheetSize.LARGE],
       showClose: false,
-      dragBar: false,
+      dragBar: true,
       backgroundColor: $r('app.color.bg_elevated')
     })
   }

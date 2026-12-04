@@ -1,6 +1,7 @@
-import { image } from '@kit.ImageKit';
+import { Colors } from '../common/Colors';
+import { pdfService, pdfViewManager, PdfView } from '@kit.PDFKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { PdfBook, PdfCrop, PdfHit, PdfHitRect, PdfOutlineItem } from '../book/PdfBook';
+import { PdfBook, PdfCrop, PdfOutlineItem } from '../book/PdfBook';
 import { ReaderTheme } from '../common/Types';
 import { Chip, SheetHeader, ThemeSlider } from '../reader/ReaderSheets';
 import { ReaderThemes } from '../reader/ReaderThemes';
@@ -8,10 +9,6 @@ import { ReaderThemes } from '../reader/ReaderThemes';
 const TAG = 'PrismPdfView';
 /** 夜间反色：按亮度阈值把白底映射为深色、黑字映射为浅灰（SDK 26 的按亮度映射版 invert）。 */
 const NIGHT_INVERT: InvertOptions = { low: 0.055, high: 0.8, threshold: 0.5, thresholdRange: 0.2 };
-/** 单页位图最长边的像素上限（放大后重渲染也不超过它，避免内存爆掉）。 */
-const MAX_RENDER_PX = 2200;
-/** 位图缓存页数。 */
-const MAX_BITMAPS = 5;
 
 function log(msg: string, e?: Object): void {
   if (e) {
@@ -21,62 +18,10 @@ function log(msg: string, e?: Object): void {
   }
 }
 
-/** 某一页的显示几何：按当前模式算出来的宽高（vp）与缩放系数（点 → vp）。 */
-interface PageBox {
-  width: number;
-  height: number;
-  /** PDF 点 → 屏幕 vp */
-  scale: number;
-  crop: PdfCrop | null;
-}
-
-class PdfPageSource implements IDataSource {
-  private count: number = 0;
-  private listeners: DataChangeListener[] = [];
-  private version: number = 0;
-
-  set(n: number): void {
-    this.count = n;
-    this.version++;
-    for (let i = 0; i < this.listeners.length; i++) {
-      this.listeners[i].onDataReloaded();
-    }
-  }
-
-  reload(): void {
-    this.version++;
-    for (let i = 0; i < this.listeners.length; i++) {
-      this.listeners[i].onDataReloaded();
-    }
-  }
-
-  key(index: number): string {
-    return `${this.version}:${index}`;
-  }
-
-  totalCount(): number {
-    return this.count;
-  }
-
-  getData(index: number): number {
-    return index;
-  }
-
-  registerDataChangeListener(listener: DataChangeListener): void {
-    if (this.listeners.indexOf(listener) < 0) {
-      this.listeners.push(listener);
-    }
-  }
-
-  unregisterDataChangeListener(listener: DataChangeListener): void {
-    const at = this.listeners.indexOf(listener);
-    if (at >= 0) this.listeners.splice(at, 1);
-  }
-}
-
 /**
- * PDF 阅读层：纵向连续滚动或横向翻页；双指缩放、双击放大；夜间反色、智能切白边；搜索结果高亮。
- * 页面位图按需渲染（单页约 10~25ms），相邻页预渲染，LRU 缓存。
+ * PDF 阅读层：基于鸿蒙官方原生 PdfView（@kit.PDFKit），原生 60/120fps 惯性滚动、
+ * 后台异步瓦片渲染、跨页连续缩放与手势；外加智能切白边（computeCrop + setPageZoom + 锁定横向漂移）、
+ * 夜间反色、原生全文搜索高亮；单击呼出/收起工具栏，双击 2× 缩放/还原（无点击翻页与翻页音效）。
  */
 @ComponentV2
 export struct PdfContent {
@@ -100,158 +45,287 @@ export struct PdfContent {
   @Local viewW: number = 0;
   @Local viewH: number = 0;
   @Local current: number = 0;
-  @Local hits: Map<number, PdfHitRect[]> = new Map();
+  @Local loading: boolean = true;
   @Local searching: boolean = false;
   @Local hitTotal: number = 0;
-  @Local hitPage: number = -1;
+  @Local hitIndex: number = 0;
 
-  private source: PdfPageSource = new PdfPageSource();
-  private bitmaps: Map<string, image.PixelMap> = new Map();
-  private order: string[] = [];
-  private density: number = 1;
-  private swiperController: SwiperController = new SwiperController();
+  private controller: pdfViewManager.PdfController = new pdfViewManager.PdfController();
+  private docLoaded: boolean = false;
   private lastJump: number = -1;
-  private realigned: boolean = false;
   private lastQuery: string = '';
+  private pendingJumpPage: number = -1;
+  private cropToken: number = 0;
+  private baseZoom: number = 0;
+  private doubleTappedZoomed: boolean = false;
+  private touchDownX: number = 0;
+  private touchDownY: number = 0;
+  private touchDownAt: number = 0;
+  private touchMoved: boolean = false;
+  private touchMulti: boolean = false;
+  private lastTapAt: number = 0;
+  private lastTapX: number = 0;
+  private lastTapY: number = 0;
+  private singleTapTimer: number = -1;
 
   aboutToAppear(): void {
-    this.density = this.getUIContext().vp2px(1);
-    this.source.set(this.pdf.pageCount);
-    // 等内容区量好尺寸再定位到上次的页码
-    setTimeout((): void => {
-      if (this.lastJump < 0 && this.viewW > 0) {
-        this.jump(this.jumpTo >= 0 ? this.jumpTo : 0);
+    const initPage = this.clampPage(this.jumpTo >= 0 ? this.jumpTo : 0);
+    this.current = initPage;
+    this.lastJump = initPage;
+    this.controller.registerPageChangedListener((pageIndex: number): void => {
+      this.onNativePageChanged(pageIndex);
+    });
+    this.controller.registerImageSelectedListener((param: pdfViewManager.ImageSelectedParam): void => {
+      const hasBuf = !!(param && param.buffer && param.buffer.byteLength > 0);
+      log(`imageSelected hasBuf=${hasBuf}`);
+      if (hasBuf && this.docLoaded) {
+        try {
+          const z = this.controller.getPageZoom();
+          const fit = this.controller.getPageFit();
+          if (z > 0.05) {
+            this.controller.setPageFit(pdfService.PageFit.FIT_NONE);
+            this.controller.setPageZoom(z === 1 ? 1.001 : z);
+            if (z === 1) {
+              this.controller.setPageZoom(1);
+            }
+            if (fit !== pdfService.PageFit.FIT_NONE && !this.doubleTappedZoomed && !this.crop) {
+              this.controller.setPageFit(fit);
+            }
+          }
+        } catch (_e) {
+          // ignore
+        }
       }
-    }, 60);
+    });
+    this.loadNativeDocument(initPage);
   }
 
   aboutToDisappear(): void {
-    this.bitmaps.forEach((pm: image.PixelMap): void => {
-      pm.release().catch((): void => {});
-    });
-    this.bitmaps.clear();
-  }
-
-  // ------------------------------------------------------------------ 几何 / 渲染
-
-  private areaW(): number {
-    return this.viewW;
-  }
-
-  private areaH(): number {
-    return Math.max(160, this.viewH - this.topPadVp - this.bottomPadVp);
-  }
-
-  private cropFor(page: number): PdfCrop | null {
-    if (!this.crop) return null;
-    return this.pdf.cropOf(page);
-  }
-
-  /** 这一页在屏幕上的尺寸（未缩放）。 */
-  boxFor(page: number): PageBox {
-    const crop = this.cropFor(page);
-    const pw = crop ? crop.w : this.pdf.widths[page];
-    const ph = crop ? crop.h : this.pdf.heights[page];
-    const useWidth = this.fitWidth && !this.horizontal;
-    const scale = useWidth ? this.areaW() / pw : Math.min(this.areaW() / pw, this.areaH() / ph);
-    const box: PageBox = { width: pw * scale, height: ph * scale, scale: scale, crop: crop };
-    return box;
-  }
-
-  /** 渲染（或取缓存）。resScale 是放大后的清晰度倍数。 */
-  bitmap(page: number, resScale: number): image.PixelMap | null {
-    const rs = Math.min(3, Math.max(1, resScale));
-    const key = `${page}:${this.night ? 'n' : 'd'}:${this.crop ? 'c' : 'f'}:${rs.toFixed(1)}`;
-    const hit = this.bitmaps.get(key);
-    if (hit) return hit;
-    const box = this.boxFor(page);
-    let w = Math.round(box.width * this.density * rs);
-    let h = Math.round(box.height * this.density * rs);
-    const longest = Math.max(w, h);
-    // 超大扫描件（如 300dpi 古籍 PDF）单页解码会卡住系统 PDF 框架：
-    // 降到 1000px 以内先出图，用户双指放大时再按需重画
-    const cap = this.pdf.sizeBytes > 12 * 1024 * 1024 ? 540 : MAX_RENDER_PX;
-    if (longest > cap) {
-      w = Math.round(w * cap / longest);
-      h = Math.round(h * cap / longest);
+    this.cropToken++;
+    if (this.singleTapTimer >= 0) {
+      clearTimeout(this.singleTapTimer);
+      this.singleTapTimer = -1;
     }
-    // 视口还没量出来时 box 是 0：此时渲染会缓存一张 1×1 的退化位图，永久变成白页
-    if (w < 8 || h < 8) return null;
-    const started = Date.now();
-    const pm = this.pdf.render(page, Math.max(1, w), Math.max(1, h), box.crop);
-    const cost = Date.now() - started;
-    if (cost > 150) {
-      log(`render page ${page} ${w}x${h} took ${cost}ms (file ${Math.round(this.pdf.sizeBytes / 1048576)}MB)`);
-    }
-    if (!pm) return null;
-    this.bitmaps.set(key, pm);
-    this.order.push(key);
-    while (this.order.length > MAX_BITMAPS) {
-      const old = this.order.shift() as string;
-      const oldPm = this.bitmaps.get(old);
-      if (oldPm) {
-        oldPm.release().catch((): void => {});
+    if (this.docLoaded) {
+      this.docLoaded = false;
+      try {
+        this.controller.releaseDocument();
+      } catch (e) {
+        log('releaseDocument failed', e as Object);
       }
-      this.bitmaps.delete(old);
     }
-    return pm;
   }
 
-  /** 打开了切白边：先算这一页的内容包围盒，算完重画。 */
-  private async ensureCrop(page: number): Promise<void> {
-    if (!this.crop || this.pdf.hasCropInfo(page)) return;
-    await this.pdf.computeCrop(page);
-    this.bitmaps.forEach((pm: image.PixelMap, key: string): void => {
-      if (key.indexOf(`${page}:`) === 0) {
-        pm.release().catch((): void => {});
-        this.bitmaps.delete(key);
+  private clampPage(page: number): number {
+    const maxPage = Math.max(0, this.pdf.pageCount - 1);
+    return Math.max(0, Math.min(maxPage, page));
+  }
+
+  private async loadNativeDocument(initPage: number): Promise<void> {
+    if (!this.pdf.filePath) {
+      this.loading = false;
+      this.onToast('PDF 文件路径无效');
+      return;
+    }
+    try {
+      const res = await this.controller.loadDocument(
+        this.pdf.filePath,
+        this.pdf.filePassword || '',
+        initPage
+      );
+      if (res !== pdfService.ParseResult.PARSE_SUCCESS) {
+        log(`PdfView loadDocument failed: ${res}`);
+        this.loading = false;
+        this.onToast(`PDF 打开失败（${res}）`);
+        return;
       }
-    });
-    this.source.reload();
+      this.docLoaded = true;
+      this.loading = false;
+      this.pendingJumpPage = initPage;
+      this.applyDisplayMode();
+      // 等待原生 PdfView 完成首帧视口测量后再确认一次适应模式与初始页码
+      setTimeout((): void => {
+        if (!this.docLoaded) return;
+        this.applyDisplayMode();
+        if (initPage > 0 && this.controller.getPageIndex() !== initPage) {
+          try {
+            this.controller.goToPage(initPage);
+          } catch (_e) {
+            // ignore
+          }
+        }
+        if (this.crop) {
+          this.applyCropZoom(initPage);
+        }
+        try {
+          const z = this.controller.getPageZoom();
+          if (z > 0.05) {
+            this.baseZoom = z;
+          }
+          log(`PdfView ready: page=${this.controller.getPageIndex()}, fit=${this.controller.getPageFit()}, zoom=${z.toFixed(2)}`);
+        } catch (_e) {
+          // ignore
+        }
+      }, 100);
+      if (this.query && this.query.trim()) {
+        this.runSearch(this.query.trim());
+      }
+    } catch (e) {
+      log('PdfView loadDocument exception', e as Object);
+      this.loading = false;
+      this.onToast('PDF 打开失败');
+    }
   }
 
-  // ------------------------------------------------------------------ 参数变化
+  // ------------------------------------------------------------------ 显示模式 & 智能切白边
 
-  @Monitor('night', 'crop', 'fitWidth', 'horizontal', 'viewW', 'viewH')
-  onDisplayChanged(): void {
-    this.bitmaps.forEach((pm: image.PixelMap): void => {
-      pm.release().catch((): void => {});
-    });
-    this.bitmaps.clear();
-    this.order = [];
-    this.source.reload();
+  private targetPageFit(): pdfService.PageFit {
+    if (this.horizontal) {
+      return pdfService.PageFit.FIT_PAGE;
+    }
+    return this.fitWidth ? pdfService.PageFit.FIT_WIDTH : pdfService.PageFit.FIT_PAGE;
+  }
+
+  private applyDisplayMode(): void {
+    if (!this.docLoaded) return;
+    try {
+      this.controller.setPageContinuous(!this.horizontal);
+      try {
+        this.controller.setDisplayDirection(
+          this.horizontal
+            ? pdfViewManager.DisplayDirection.HORIZONTAL
+            : pdfViewManager.DisplayDirection.VERTICAL
+        );
+      } catch (_e) {
+        // API < 20 忽略
+      }
+      this.controller.setPageFit(this.targetPageFit());
+      if (this.crop && !this.horizontal) {
+        this.applyCropZoom(this.current);
+      } else {
+        this.controller.enablePageDrag(true, true);
+      }
+    } catch (e) {
+      log('applyDisplayMode failed', e as Object);
+    }
+  }
+
+  /**
+   * 智能切白边：用 PdfBook.computeCrop 测出正文包围盒，计算去白边所需的放大倍率，
+   * 在 PdfView 里自动放大并锁定横向拖动，让正文刚好顶满屏幕且下滑绝不左右飘移。
+   */
+  private async applyCropZoom(page: number): Promise<void> {
+    if (!this.docLoaded) return;
+    const token = ++this.cropToken;
+    if (!this.crop) {
+      try {
+        this.controller.enablePageDrag(true, true);
+        this.controller.setPageFit(this.targetPageFit());
+      } catch (e) {
+        log('reset crop zoom failed', e as Object);
+      }
+      return;
+    }
+    const p = this.clampPage(page);
+    const crop: PdfCrop | null = await this.pdf.computeCrop(p);
+    if (token !== this.cropToken || !this.docLoaded || !this.crop) return;
+    const pw = this.pdf.widths[p] || 595;
+    if (!crop || crop.w <= 0 || crop.w >= pw * 0.96) {
+      try {
+        this.controller.enablePageDrag(true, true);
+        this.controller.setPageFit(this.targetPageFit());
+      } catch (_e) {
+        // ignore
+      }
+      return;
+    }
+    const ratio = Math.max(1.0, Math.min(2.2, pw / crop.w));
+    try {
+      // 先切到适应宽度，等一帧读出基准缩放比，再按白边比例放大
+      this.controller.setPageFit(pdfService.PageFit.FIT_WIDTH);
+      setTimeout((): void => {
+        if (token !== this.cropToken || !this.docLoaded || !this.crop) return;
+        try {
+          const baseZoom = this.controller.getPageZoom();
+          const base = baseZoom > 0.05 ? baseZoom : 1;
+          this.baseZoom = base;
+          const targetZoom = Math.min(10, Math.max(0.1, base * ratio));
+          this.controller.setPageFit(pdfService.PageFit.FIT_NONE);
+          this.controller.setPageZoom(targetZoom);
+          // 纵向模式下锁定横向拖动，避免切白边放大后下滑触发左右漂移
+          this.controller.enablePageDrag(true, this.horizontal);
+        } catch (e) {
+          log('setPageZoom for crop failed', e as Object);
+        }
+      }, 60);
+    } catch (e) {
+      log('applyCropZoom failed', e as Object);
+    }
+  }
+
+  // ------------------------------------------------------------------ 参数监听
+
+  @Monitor('horizontal', 'fitWidth')
+  onLayoutModeChanged(): void {
+    this.applyDisplayMode();
+  }
+
+  @Monitor('crop')
+  onCropChanged(): void {
+    this.applyCropZoom(this.current);
   }
 
   @Monitor('query')
-  async onQuery(): Promise<void> {
+  onQuery(): void {
     const q = (this.query || '').trim();
     if (q === this.lastQuery) return;
     this.lastQuery = q;
-    this.hits = new Map();
+    this.runSearch(q);
+  }
+
+  private runSearch(q: string): void {
     this.hitTotal = 0;
-    this.hitPage = -1;
-    if (!q) return;
-    this.searching = true;
-    const list = await this.pdf.search(q);
-    const map = new Map<number, PdfHitRect[]>();
-    for (let i = 0; i < list.length; i++) {
-      const h: PdfHit = list[i];
-      const prev = map.get(h.page);
-      if (prev) {
-        map.set(h.page, prev.concat(h.rects));
-      } else {
-        map.set(h.page, h.rects.slice());
+    this.hitIndex = 0;
+    if (!this.docLoaded) return;
+    if (!q) {
+      this.searching = false;
+      try {
+        this.controller.clearSearch();
+      } catch (_e) {
+        // ignore
       }
+      return;
     }
-    this.hits = map;
-    this.hitTotal = list.length;
-    this.searching = false;
-    if (list.length === 0) {
-      this.onToast(`没有找到「${q}」`);
+    this.searching = true;
+    try {
+      this.controller.searchKey(q, (total: number): void => {
+        this.searching = false;
+        this.hitTotal = total;
+        this.hitIndex = 0;
+        if (total <= 0) {
+          this.onToast(`没有找到「${q}」`);
+        } else {
+          try {
+            this.controller.setSearchIndex(0);
+          } catch (_e) {
+            // ignore
+          }
+        }
+      });
+    } catch (e) {
+      this.searching = false;
+      log('searchKey failed', e as Object);
     }
-    // 跳到第一个命中页
-    if (list.length > 0) {
-      this.jump(list[0].page);
+  }
+
+  private stepSearch(delta: number): void {
+    if (!this.docLoaded || this.hitTotal <= 0) return;
+    const next = (this.hitIndex + delta + this.hitTotal) % this.hitTotal;
+    this.hitIndex = next;
+    try {
+      this.controller.setSearchIndex(next);
+    } catch (_e) {
+      // ignore
     }
   }
 
@@ -269,93 +343,179 @@ export struct PdfContent {
     this.jump(this.current + (this.turnDir >= 0 ? 1 : -1));
   }
 
-  /** 跳到某一页：横向用 Swiper，纵向用 List 的 scrollToIndex。 */
   jump(page: number): void {
-    const p = Math.max(0, Math.min(this.pdf.pageCount - 1, page));
+    const p = this.clampPage(page);
     this.lastJump = p;
     this.current = p;
-    this.scroller.scrollToIndex(p, false, ScrollAlign.START);
-    if (this.horizontal) {
-      this.swiperController.changeIndex(p, false);
+    this.pendingJumpPage = p;
+    if (this.docLoaded) {
+      try {
+        this.controller.goToPage(p);
+      } catch (e) {
+        log('goToPage failed', e as Object);
+      }
     }
     this.onPage(p);
   }
 
-  private scroller: Scroller = new Scroller();
-
-  private onVisible(first: number): void {
-    if (first !== this.current) {
-      this.current = first;
-      this.onPage(first);
-    }
-    // 超大扫描件（>12MB）单页解码就要几百毫秒：只画当前页，不预渲染、不做切白边分析，
-    // 否则主线程连续解码 4 页会被系统以 THREAD_BLOCK_6S 杀掉
-    if (this.pdf.sizeBytes > 12 * 1024 * 1024) {
-      this.bitmap(first, 1);
+  private onNativePageChanged(pageIndex: number): void {
+    if (!this.docLoaded) return;
+    const p = this.clampPage(pageIndex);
+    if (this.pendingJumpPage >= 0) {
+      if (p === this.pendingJumpPage) {
+        this.pendingJumpPage = -1;
+      }
+      if (p !== this.current) {
+        this.current = p;
+        this.onPage(p);
+      }
       return;
     }
-    // 邻页预渲染 + 切白边分析
-    for (let d = -1; d <= 2; d++) {
-      const p = first + d;
-      if (p >= 0 && p < this.pdf.pageCount) {
-        this.bitmap(p, 1);
-        this.ensureCrop(p).catch((e: Error): void => log('ensureCrop failed', e));
+    if (p !== this.current) {
+      this.current = p;
+      this.onPage(p);
+    }
+  }
+
+  /** 双击缩放：在默认适应大小与 2 倍放大之间切换（不触发单击菜单）。 */
+  private toggleDoubleTapZoom(): void {
+    if (!this.docLoaded) return;
+    try {
+      const cur = this.controller.getPageZoom();
+      const base = this.baseZoom > 0.05 ? this.baseZoom : (cur > 0.05 ? cur : 1);
+      if (this.doubleTappedZoomed || cur > base * 1.25) {
+        this.doubleTappedZoomed = false;
+        if (this.crop && !this.horizontal) {
+          this.applyCropZoom(this.current);
+        } else {
+          this.controller.enablePageDrag(true, true);
+          this.controller.setPageFit(this.targetPageFit());
+        }
+        log(`double-tap reset zoom (base=${base.toFixed(2)})`);
+      } else {
+        if (this.baseZoom <= 0.05 && cur > 0.05) {
+          this.baseZoom = cur;
+        }
+        this.doubleTappedZoomed = true;
+        const target = Math.min(10, Math.max(0.1, base * 2.0));
+        this.controller.setPageFit(pdfService.PageFit.FIT_NONE);
+        this.controller.setPageZoom(target);
+        this.controller.enablePageDrag(true, true);
+        // 部分版本 setPageFit(FIT_NONE) 需要一帧生效，补一次 setPageZoom 确保缩放落地
+        setTimeout((): void => {
+          if (!this.docLoaded || !this.doubleTappedZoomed) return;
+          try {
+            const actual = this.controller.getPageZoom();
+            if (Math.abs(actual - target) > 0.08) {
+              this.controller.setPageZoom(target);
+            }
+            log(`double-tap zoom verified: target=${target.toFixed(2)}, actual=${this.controller.getPageZoom().toFixed(2)}`);
+          } catch (_e) {
+            // ignore
+          }
+        }, 60);
+        log(`double-tap zoom -> ${target.toFixed(2)} (base=${base.toFixed(2)})`);
       }
+    } catch (e) {
+      log('toggleDoubleTapZoom failed', e as Object);
+    }
+  }
+
+  private handleSingleTap(): void {
+    log(`singleTap toggleBars barsVisible=${this.barsVisible}`);
+    this.onToggleBars();
+  }
+
+  /**
+   * 旁路监听触摸事件来识别单击/双击，完全不拦截原生 PdfView 的滚动、惯性飞滑和双指缩放。
+   * 双击会取消待触发的单击定时器，确保双击缩放绝不会弹出菜单。
+   */
+  private onContainerTouch(e: TouchEvent): void {
+    if (e.touches.length > 1) {
+      this.touchMulti = true;
+      return;
+    }
+    const t = e.touches.length > 0 ? e.touches[0] : (e.changedTouches.length > 0 ? e.changedTouches[0] : null);
+    if (!t) return;
+    if (e.type === TouchType.Down) {
+      this.touchDownX = t.x;
+      this.touchDownY = t.y;
+      this.touchDownAt = Date.now();
+      this.touchMoved = false;
+      this.touchMulti = false;
+    } else if (e.type === TouchType.Move) {
+      if (Math.hypot(t.x - this.touchDownX, t.y - this.touchDownY) > 10) {
+        this.touchMoved = true;
+      }
+    } else if (e.type === TouchType.Up) {
+      const now = Date.now();
+      if (this.touchMoved || this.touchMulti || this.touchDownAt <= 0 || now - this.touchDownAt > 280) {
+        return;
+      }
+      const x = this.touchDownX;
+      const y = this.touchDownY;
+      if (this.lastTapAt > 0 && now - this.lastTapAt < 360 && Math.hypot(x - this.lastTapX, y - this.lastTapY) < 48) {
+        if (this.singleTapTimer >= 0) {
+          clearTimeout(this.singleTapTimer);
+          this.singleTapTimer = -1;
+        }
+        this.lastTapAt = 0;
+        this.toggleDoubleTapZoom();
+      } else {
+        this.lastTapAt = now;
+        this.lastTapX = x;
+        this.lastTapY = y;
+        if (this.singleTapTimer >= 0) {
+          clearTimeout(this.singleTapTimer);
+        }
+        this.singleTapTimer = setTimeout((): void => {
+          this.singleTapTimer = -1;
+          this.handleSingleTap();
+        }, 300);
+      }
+    } else if (e.type === TouchType.Cancel) {
+      this.touchMoved = true;
     }
   }
 
   // ------------------------------------------------------------------ 渲染
 
-  @Builder
-  page(item: number) {
-    PdfPageView({
-      pdf: this.pdf, page: item, box: this.boxFor(item), night: this.night, density: this.density,
-      rects: this.hits.get(item) || [], accent: ReaderThemes.accent(this.theme),
-      render: (resScale: number): image.PixelMap | null => this.bitmap(item, resScale),
-      onTap: (): void => this.onToggleBars()
-    })
-  }
-
   build() {
     Stack({ alignContent: Alignment.Top }) {
-      // 视口没量出来之前不建 List：此时每页高度是 0，List 会认为 144 页都装得下而一次性全部构建，
-      // 随后每页再各自渲染，既白页又拖死主线程
-      if (this.viewW <= 0 || this.viewH <= 0) {
+      Column() {
+        PdfView({
+          controller: this.controller,
+          pageLayout: pdfService.PageLayout.LAYOUT_SINGLE,
+          isContinuous: !this.horizontal,
+          showScroll: false,
+          pageFit: this.targetPageFit()
+        })
+          .width('100%')
+          .height('100%')
+          .invert(this.night ? NIGHT_INVERT : 0)
+      }
+      .width('100%')
+      .height('100%')
+      .padding({ top: this.topPadVp, bottom: this.bottomPadVp })
+      .priorityGesture(
+        GestureGroup(GestureMode.Exclusive,
+          TapGesture({ count: 2 }).tag('prismTap2').onAction((): void => {
+            this.toggleDoubleTapZoom();
+          }),
+          TapGesture({ count: 1 }).tag('prismTap1').onAction((): void => {
+            this.handleSingleTap();
+          })
+        )
+      )
+
+      if (this.loading) {
         Column() {
           LoadingProgress().width(36).height(36).color(this.theme.sub)
         }
         .width('100%')
         .height('100%')
         .justifyContent(FlexAlign.Center)
-      } else if (this.horizontal) {
-        Swiper(this.swiperController) {
-          LazyForEach(this.source, (item: number) => {
-            this.page(item)
-          }, (item: number): string => this.source.key(item))
-        }
-        .width(this.areaW())
-        .height(this.areaH())
-        .indicator(false)
-        .loop(false)
-        .cachedCount(2)
-        .curve(Curve.EaseOut)
-        .onChange((index: number): void => this.onVisible(index))
-        .margin({ top: this.topPadVp })
-      } else {
-        List({ scroller: this.scroller }) {
-          LazyForEach(this.source, (item: number) => {
-            ListItem() {
-              this.page(item)
-            }
-          }, (item: number): string => this.source.key(item))
-        }
-        .width(this.areaW())
-        .height(this.areaH())
-        .cachedCount(3)
-        .scrollBar(BarState.Off)
-        .edgeEffect(EdgeEffect.Spring)
-        .onScrollIndex((first: number): void => this.onVisible(first))
-        .margin({ top: this.topPadVp })
+        .hitTestBehavior(HitTestMode.Transparent)
       }
 
       if (this.searching) {
@@ -367,170 +527,43 @@ export struct PdfContent {
         }
         .padding({ left: 14, right: 14, top: 8, bottom: 8 })
         .borderRadius(16)
-        .backgroundColor(this.night ? '#EE151822' : '#EEFFFFFF')
+        .backgroundColor(this.night ? Colors.glassNight : Colors.glassWhite)
+        .position({ x: 12, y: this.topPadVp + 12 })
+      } else if (this.hitTotal > 0) {
+        Row({ space: 6 }) {
+          Text(`${this.hitIndex + 1} / ${this.hitTotal}`)
+            .fontSize(12)
+            .fontColor(this.theme.ink)
+            .padding({ left: 6, right: 4 })
+          Text('‹')
+            .fontSize(18)
+            .fontColor(this.theme.ink)
+            .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+            .onClick((): void => this.stepSearch(-1))
+          Text('›')
+            .fontSize(18)
+            .fontColor(this.theme.ink)
+            .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+            .onClick((): void => this.stepSearch(1))
+        }
+        .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+        .borderRadius(16)
+        .backgroundColor(this.night ? Colors.glassNight : Colors.glassWhite)
         .position({ x: 12, y: this.topPadVp + 12 })
       }
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(this.night ? '#0D0F14' : this.theme.paper)
+    .backgroundColor(this.night ? Colors.nightPaper : this.theme.paper)
     .onAreaChange((_o: Area, n: Area): void => {
       const w = Number(n.width);
       const h = Number(n.height);
       if (w > 0 && h > 0 && (w !== this.viewW || h !== this.viewH)) {
         this.viewW = w;
         this.viewH = h;
-        if (!this.realigned) {
-          this.realigned = true;
-          // List 建好、页面有真实高度之后再定位，否则 scrollToIndex 落在空白处
-          setTimeout((): void => {
-            this.jump(this.jumpTo >= 0 ? this.jumpTo : 0);
-          }, 0);
-        }
       }
     })
   }
-}
-
-/** 单页：位图 + 搜索高亮 + 双指缩放 / 双击 / 拖动。 */
-@ComponentV2
-export struct PdfPageView {
-  @Param @Require pdf: PdfBook;
-  @Param page: number = 0;
-  @Param @Require box: PageBox;
-  @Param night: boolean = false;
-  @Param density: number = 1;
-  @Param rects: PdfHitRect[] = [];
-  @Param accent: string = '#2563EB';
-  @Param render: (resScale: number) => image.PixelMap | null = () => null;
-  @Param onTap: () => void = () => {};
-
-  @Local pm: image.PixelMap | null = null;
-  @Local zoom: number = 1;
-  @Local panX: number = 0;
-  @Local panY: number = 0;
-  @Local resScale: number = 1;
-  private baseX: number = 0;
-  private baseY: number = 0;
-  private baseZoom: number = 1;
-
-  aboutToAppear(): void {
-    this.pm = this.render(1);
-  }
-
-  /** 首帧时父组件可能还没量出视口（box 为 0）：量出来之后必须重画，否则一直白页。 */
-  @Monitor('box')
-  onBoxChanged(): void {
-    if (this.box.width > 2 && this.box.height > 2) {
-      this.pm = this.render(this.resScale);
-    }
-  }
-
-  private clampOffset(x: number, y: number): Pos {
-    const maxX = Math.max(0, (this.box.width * this.zoom - this.box.width) / 2);
-    const maxY = Math.max(0, (this.box.height * this.zoom - this.box.height) / 2);
-    const p: Pos = { x: Math.max(-maxX, Math.min(maxX, x)), y: Math.max(-maxY, Math.min(maxY, y)) };
-    return p;
-  }
-
-  private applyZoom(z: number): void {
-    this.zoom = Math.max(1, Math.min(4, z));
-    if (this.zoom <= 1.001) {
-      this.zoom = 1;
-      this.panX = 0;
-      this.panY = 0;
-    }
-    // 放大后重新渲染更清晰的位图
-    const want = Math.min(3, Math.max(1, Math.ceil(this.zoom)));
-    if (this.resScale !== want) {
-      this.resScale = want;
-      this.pm = this.render(this.resScale);
-    }
-  }
-
-  @Builder
-  hitRect(r: PdfHitRect) {
-    Column()
-      .width(Math.max(6, (r.right - r.left) * this.box.scale))
-      .height(Math.max(6, (r.bottom - r.top) * this.box.scale))
-      .position({
-        x: (r.left - (this.box.crop ? this.box.crop.x : 0)) * this.box.scale,
-        y: (r.top - (this.box.crop ? this.box.crop.y : 0)) * this.box.scale
-      })
-      .backgroundColor(this.accent)
-      .opacity(0.3)
-      .borderRadius(2)
-      .hitTestBehavior(HitTestMode.None)
-  }
-
-  build() {
-    Stack({ alignContent: Alignment.TopStart }) {
-      if (this.pm) {
-        Image(this.pm)
-          .width(this.box.width)
-          .height(this.box.height)
-          .interpolation(ImageInterpolation.Medium)
-          .draggable(false)
-          .invert(this.night ? NIGHT_INVERT : 0)
-      } else {
-        Column()
-          .width(this.box.width)
-          .height(this.box.height)
-          .backgroundColor(this.night ? '#151822' : '#FFFFFF')
-      }
-      if (this.rects.length > 0 && this.zoom < 1.5) {
-        ForEach(this.rects, (r: PdfHitRect, i: number) => {
-          this.hitRect(r)
-        }, (r: PdfHitRect, i: number): string => `${i}_${r.top}_${r.left}`)
-      }
-    }
-    .width(this.box.width)
-    .height(this.box.height)
-    .clip(true)
-    .onAreaChange((_old: Area, area: Area): void => {
-      // 视图量出真实尺寸后再画一次：首帧 box 为 0 时渲染会返回 null，之后没有别的时机补画
-      if (!this.pm && Number(area.width) > 2 && Number(area.height) > 2) {
-        this.pm = this.render(this.resScale);
-      }
-    })
-    .scale({ x: this.zoom, y: this.zoom, centerX: '50%', centerY: '50%' })
-    .translate({ x: this.panX, y: this.panY })
-    .gesture(
-      GestureGroup(GestureMode.Exclusive,
-        TapGesture({ count: 2 }).onAction((): void => {
-          this.applyZoom(this.zoom > 1 ? 1 : 2.5);
-        }),
-        TapGesture({ count: 1 }).onAction((): void => {
-          if (this.zoom <= 1.001) {
-            this.onTap();
-          }
-        }),
-        PanGesture({ fingers: 1, distance: 4 })
-          .onActionStart((): void => {
-            this.baseX = this.panX;
-            this.baseY = this.panY;
-          })
-          .onActionUpdate((e: GestureEvent): void => {
-            if (this.zoom <= 1.001) return;
-            const next = this.clampOffset(this.baseX + e.offsetX, this.baseY + e.offsetY);
-            this.panX = next.x;
-            this.panY = next.y;
-          }),
-        PinchGesture({ fingers: 2 })
-          .onActionStart((): void => {
-            this.baseZoom = this.zoom;
-          })
-          .onActionUpdate((e: GestureEvent): void => {
-            this.applyZoom(this.baseZoom * e.scale);
-          })
-      )
-    )
-  }
-}
-
-interface Pos {
-  x: number;
-  y: number;
 }
 
 // ------------------------------------------------------------------ PDF 面板

@@ -107,6 +107,18 @@
     {
       "name": "text_body_muted",
       "value": "#8A92A0"
+    },
+    {
+      "name": "accent_solid",
+      "value": "#1D4ED8"
+    },
+    {
+      "name": "accent_gold_solid",
+      "value": "#92400E"
+    },
+    {
+      "name": "field_border",
+      "value": "#7C8698"
     }
   ]
 }

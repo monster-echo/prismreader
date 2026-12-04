@@ -1,5 +1,6 @@
+import { Colors } from '../common/Colors';
 import { BookRecord, formatBookSize, formatPercent } from '../book/Model';
-import { formatLabel, shelfSubtitle } from '../book/ShelfLogic';
+import { formatLabel, primarySubjectOf, shelfSubtitle } from '../book/ShelfLogic';
 import { pickPaletteColor } from '../book/ColorUtil';
 
 /**
@@ -7,7 +8,7 @@ import { pickPaletteColor } from '../book/ColorUtil';
  * 页面自己的业务文案留在页面里，避免这里长成第二个设计系统。
  */
 
-const COVER_PALETTE: string[] = ['#1E3A8A', '#334155', '#0F766E', '#92400E', '#5B21B6', '#9F1239', '#1D4ED8', '#0E7490'];
+const COVER_PALETTE: string[] = [Colors.blueDeep, Colors.slate700, Colors.teal, Colors.goldDarker, Colors.violet, Colors.roseDeep, Colors.blueStrong, Colors.cyan];
 
 @ComponentV2
 export struct SectionLabel {
@@ -27,10 +28,10 @@ export struct SectionLabel {
 export struct ProTag {
   build() {
     Text('PRO')
-      .fontSize(9)
+      .fontSize(10)
       .fontWeight(FontWeight.Bold)
       .fontColor(Color.White)
-      .backgroundColor($r('app.color.accent_gold'))
+      .backgroundColor($r('app.color.accent_gold_solid'))
       .borderRadius(4)
       .padding({ left: 4, right: 4, top: 1, bottom: 1 })
       .margin({ left: 6 })
@@ -45,6 +46,10 @@ export struct SettingsNavRow {
   @Param pro: boolean = false;
   @Param danger: boolean = false;
   @Param last: boolean = false;
+  /** 右侧箭头；纯展示 / 复制类行关掉，避免暗示一个不存在的页面 */
+  @Param chevron: boolean = true;
+  /** 有明确动作时用文字代替箭头，例如「复制」 */
+  @Param action: string = '';
   @Param onTap: () => void = () => {};
 
   build() {
@@ -64,17 +69,23 @@ export struct SettingsNavRow {
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .constraintSize({ maxWidth: 180 })
       }
-      Image($r('app.media.ic_chevron_right'))
-        .width(14)
-        .height(14)
-        .fillColor($r('app.color.text_muted'))
+      if (this.action) {
+        Text(this.action)
+          .fontSize(12)
+          .fontColor($r('app.color.accent_blue'))
+      } else if (this.chevron) {
+        Image($r('app.media.ic_chevron_right'))
+          .width(14)
+          .height(14)
+          .fillColor($r('app.color.text_muted'))
+      }
     }
     .width('100%')
     .height(52)
     .padding({ left: 16, right: 16 })
     .border({ width: { bottom: this.last ? 0 : 0.6 }, color: $r('app.color.divider') })
     .onClick(() => this.onTap())
-    .accessibilityText(this.label)
+    .accessibilityText(this.action ? `${this.label}，${this.action}` : this.label)
   }
 }
 
@@ -136,7 +147,7 @@ export struct BookCover {
         Text(this.book.title)
           .fontSize(Math.max(10, Math.round(this.w / 8)))
           .fontWeight(FontWeight.Medium)
-          .fontColor('#FFFFFF')
+          .fontColor(Colors.white)
           .maxLines(3)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .width('100%')
@@ -145,7 +156,7 @@ export struct BookCover {
       .height('100%')
       .padding(Math.max(5, Math.round(this.w / 12)))
       .alignItems(HorizontalAlign.Start)
-      .linearGradient({ angle: 145, colors: [[this.base(), 0.0], ['#111827', 1.0]] })
+      .linearGradient({ angle: 145, colors: [[this.base(), 0.0], [Colors.inkSlate, 1.0]] })
 
       if (this.book.coverPath && !this.failed) {
         Image('file://' + this.book.coverPath)
@@ -159,25 +170,44 @@ export struct BookCover {
       }
 
       Row() {
-        Text(formatLabel(this.book.format))
-          .fontSize(8)
-          .fontWeight(FontWeight.Bold)
-          .fontColor('#FFFFFF')
-          .backgroundColor('#66000000')
-          .borderRadius(3)
-          .padding({ left: 4, right: 4, top: 1, bottom: 1 })
+        if (this.w >= 64) {
+          Text(primarySubjectOf(this.book))
+            .fontSize(10)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(Colors.white)
+            .backgroundColor(Colors.scrim40)
+            .borderRadius(3)
+            .padding({ left: 4, right: 4, top: 1, bottom: 1 })
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .constraintSize({ maxWidth: this.w * 0.62 })
+        }
         Blank()
         if (this.book.missing) {
           Text('失效')
-            .fontSize(8)
-            .fontColor('#FFFFFF')
-            .backgroundColor('#CCB3261E')
+            .fontSize(10)
+            .fontColor(Colors.white)
+            .backgroundColor(Colors.dangerGlass)
             .borderRadius(3)
-            .padding({ left: 4, right: 4, top: 1, bottom: 1 })
+            .padding({ left: 3, right: 3, top: 1, bottom: 1 })
+            .maxLines(1)
+            .constraintSize({ maxWidth: this.w * 0.48 })
         }
       }
       .width('100%')
       .padding(4)
+
+      if (this.w >= 64) {
+        Text(formatLabel(this.book.format))
+          .fontSize(10)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(Colors.white)
+          .backgroundColor(Colors.scrim40)
+          .borderRadius(3)
+          .padding({ left: 4, right: 4, top: 1, bottom: 1 })
+          .maxLines(1)
+          .position({ right: 4, bottom: 4 })
+      }
     }
     .width(this.w)
     .height(this.h)
@@ -226,7 +256,7 @@ export struct EmptyHint {
           .height(44)
           .fontSize(14)
           .fontColor(Color.White)
-          .backgroundColor($r('app.color.accent_blue'))
+          .backgroundColor($r('app.color.accent_solid'))
           .borderRadius(10)
           .margin({ top: 6 })
           .onClick(() => this.onAction())

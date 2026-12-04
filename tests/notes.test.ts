@@ -11,7 +11,7 @@ function ann(id: string, book: string, chapter: number, start: number, type: str
 
 function book(id: string, lastReadAt: number, groups: string[] = []): BookRecord {
   return { id: id, title: '书 ' + id, author: '作者', format: 'epub', uri: 'file://docs/' + id, localPath: '/data/' + id,
-    fileHash: id, fileSize: 10, coverPath: '/c/' + id, description: '简介', groupIds: groups, progress: 0.4,
+    fileHash: id, fileSize: 10, coverPath: '/c/' + id, description: '简介', subjects: [], groupIds: groups, progress: 0.4,
     locator: newLocator(2, 300), chapterTitle: '第三章', totalReadMs: 5000, lastReadAt: lastReadAt, addedAt: 1,
     finished: false, fromFolder: false, missing: false };
 }
@@ -39,9 +39,11 @@ suite('Markdown export', () => {
 });
 
 suite('backup roundtrip', () => {
+  const categorized = book('A', 100, ['g1']);
+  categorized.subjects = ['历史', '技术'];
   const data: BackupData = {
     groups: [{ id: 'g1', name: '技术', createdAt: 5 }],
-    books: [book('A', 100, ['g1']), book('B', 200)],
+    books: [categorized, book('B', 200)],
     annotations: [ann('a1', 'A', 0, 0, 'highlight', '原文'), ann('a2', 'B', 1, 5, 'note', 'x', 'n')],
     readStats: [{ day: '2026-11-28', ms: 60000 }]
   };
@@ -54,6 +56,7 @@ suite('backup roundtrip', () => {
   eq(b.books.length, 2, 'books');
   eq(b.books[0].localPath, '', 'sandbox path not carried');
   eq(b.books[0].missing, true, 'restored books start as missing until relinked');
+  eq(b.books[0].subjects, ['历史', '技术'], 'subjects survive backup');
   eq(b.annotations.length, 2, 'annotations');
   eq(b.settings, '{"fontSizeVp":20}', 'settings json preserved');
   eq(previewBackup(b), { books: 2, annotations: 2, groups: 1, statDays: 1, exportedAt: b.exportedAt }, 'preview');

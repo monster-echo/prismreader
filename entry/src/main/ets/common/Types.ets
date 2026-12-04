@@ -1,4 +1,5 @@
-import { CustomFont, PageMode, PdfDirection, ProTier, ShelfSort, TextAlignMode, ThemeMode } from '../book/Model';
+import { CustomFont, PageMode, PdfDirection, ShelfSort, TextAlignMode, ThemeMode } from '../book/Model';
+import { VariantMode } from '../book/Variant';
 
 /**
  * 领域模型（BookRecord / AnnotationRecord / 各种字面量联合类型）统一放在 book/Model.ts，
@@ -23,6 +24,8 @@ export interface ReaderLaunchParams {
   bookId: string;
   chapter: number;
   start: number;
+  /** 订阅文章：有值时忽略 bookId，走 FeedStore 的正文 */
+  articleId?: string;
 }
 
 export interface LegalDocParams {
@@ -40,8 +43,6 @@ export interface DiagItem {
 /** 反序列化用的宽松结构：全部可选，缺字段走默认值。 */
 interface RawPrefs {
   themeMode?: ThemeMode;
-  privacyAccepted?: boolean;
-  proTier?: ProTier;
   fontSizeVp?: number;
   lineHeight?: number;
   paragraphSpacingVp?: number;
@@ -49,6 +50,7 @@ interface RawPrefs {
   marginVVp?: number;
   fontFamily?: string;
   align?: TextAlignMode;
+  variant?: VariantMode;
   pageMode?: PageMode;
   readerTheme?: string;
   followSystemTheme?: boolean;
@@ -61,6 +63,9 @@ interface RawPrefs {
   pdfCrop?: boolean;
   pdfFitWidth?: boolean;
   volumeKeys?: boolean;
+  ttsPerson?: number;
+  ttsRate?: number;
+  ttsPitch?: number;
   customFonts?: CustomFont[];
 }
 
@@ -71,8 +76,6 @@ interface RawPrefs {
 @ObservedV2
 export class ReaderSettings {
   @Trace themeMode: ThemeMode = 'system';
-  @Trace privacyAccepted: boolean = false;
-  @Trace proTier: ProTier = 'free';
 
   // —— 阅读排版（EPUB / TXT）——
   @Trace fontSizeVp: number = 18;
@@ -83,6 +86,8 @@ export class ReaderSettings {
   /** 排版引擎里的字体族名；空串 = 系统默认 */
   @Trace fontFamily: string = '';
   @Trace align: TextAlignMode = 'justify';
+  /** 繁简转换：原文 / 繁转简 / 简转繁（只影响显示，不改文件与笔记） */
+  @Trace variant: VariantMode = 'off';
   @Trace pageMode: PageMode = 'cover';
   /** white / paper / green / dark */
   @Trace readerTheme: string = 'paper';
@@ -107,6 +112,12 @@ export class ReaderSettings {
   /** 音量键翻页（平板 / 2in1 与手机均可用；关闭后音量键只调系统音量） */
   @Trace volumeKeys: boolean = true;
 
+  /** 系统朗读音色（CoreSpeechKit person） */
+  @Trace ttsPerson: number = 13;
+  /** 语速 0.6~1.6；音调 0.7~1.3 */
+  @Trace ttsRate: number = 1;
+  @Trace ttsPitch: number = 1;
+
   // —— Pro：自定义字体 ——
   @Trace customFonts: CustomFont[] = [];
 
@@ -121,13 +132,11 @@ export class ReaderSettings {
   /**
    * 显式列字段，不能写 JSON.stringify(this)：
    * @Trace 字段是访问器，不是自有可枚举属性，直接 stringify 会得到 {}，
-   * 结果就是「隐私同意 / 主题 / 音量键」每次启动都被重置。
+   * 结果就是「主题 / 音量键」每次启动都被重置。
    */
   toJson(): string {
     const raw: RawPrefs = {
       themeMode: this.themeMode,
-      privacyAccepted: this.privacyAccepted,
-      proTier: this.proTier,
       fontSizeVp: this.fontSizeVp,
       lineHeight: this.lineHeight,
       paragraphSpacingVp: this.paragraphSpacingVp,
@@ -135,6 +144,7 @@ export class ReaderSettings {
       marginVVp: this.marginVVp,
       fontFamily: this.fontFamily,
       align: this.align,
+      variant: this.variant,
       pageMode: this.pageMode,
       readerTheme: this.readerTheme,
       followSystemTheme: this.followSystemTheme,
@@ -147,6 +157,9 @@ export class ReaderSettings {
       pdfCrop: this.pdfCrop,
       pdfFitWidth: this.pdfFitWidth,
       volumeKeys: this.volumeKeys,
+      ttsPerson: this.ttsPerson,
+      ttsRate: this.ttsRate,
+      ttsPitch: this.ttsPitch,
       customFonts: this.customFonts
     };
     return JSON.stringify(raw);
@@ -163,8 +176,6 @@ export class ReaderSettings {
     }
     if (!o) return s;
     if (o.themeMode === 'light' || o.themeMode === 'dark' || o.themeMode === 'system') s.themeMode = o.themeMode;
-    s.privacyAccepted = o.privacyAccepted === true;
-    s.proTier = o.proTier === 'pro' ? 'pro' : 'free';
     if (typeof o.fontSizeVp === 'number') s.fontSizeVp = ReaderSettings.clampFontSize(o.fontSizeVp);
     if (typeof o.lineHeight === 'number') s.lineHeight = ReaderSettings.clampLineHeight(o.lineHeight);
     if (typeof o.paragraphSpacingVp === 'number') {
@@ -174,6 +185,7 @@ export class ReaderSettings {
     if (typeof o.marginVVp === 'number') s.marginVVp = Math.min(48, Math.max(4, o.marginVVp));
     if (typeof o.fontFamily === 'string') s.fontFamily = o.fontFamily;
     if (o.align === 'justify' || o.align === 'left') s.align = o.align;
+    if (o.variant === 't2s' || o.variant === 's2t' || o.variant === 'off') s.variant = o.variant;
     if (o.pageMode === 'cover' || o.pageMode === 'slide' || o.pageMode === 'curl' || o.pageMode === 'scroll') {
       s.pageMode = o.pageMode;
     }
@@ -188,6 +200,9 @@ export class ReaderSettings {
     s.pdfCrop = o.pdfCrop === true;
     s.pdfFitWidth = o.pdfFitWidth !== false;
     s.volumeKeys = o.volumeKeys !== false;
+    if (typeof o.ttsPerson === 'number' && isFinite(o.ttsPerson)) s.ttsPerson = Math.round(o.ttsPerson);
+    if (typeof o.ttsRate === 'number' && isFinite(o.ttsRate)) s.ttsRate = Math.min(1.6, Math.max(0.6, Math.round(o.ttsRate * 10) / 10));
+    if (typeof o.ttsPitch === 'number' && isFinite(o.ttsPitch)) s.ttsPitch = Math.min(1.3, Math.max(0.7, Math.round(o.ttsPitch * 20) / 20));
     if (o.customFonts && Array.isArray(o.customFonts)) s.customFonts = o.customFonts;
     return s;
   }

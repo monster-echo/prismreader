@@ -22,8 +22,8 @@ suite('EPUB fixture (generated guide)', () => {
   ok(pkg !== null, 'opf parsed');
   relativizePackage(pkg as EpubPackage, opfPath);
   const p = pkg as EpubPackage;
-  eq(p.metadata.title, '棱镜阅读使用指南', 'title');
-  eq(p.metadata.author, '棱镜阅读', 'author');
+  eq(p.metadata.title, '棱镜阅读器使用指南', 'title');
+  eq(p.metadata.author, '棱镜阅读器', 'author');
   eq(p.metadata.description.indexOf('官方使用指南') >= 0, true, 'description');
   eq(p.spine.length, 6, 'spine count');
   eq(p.spine.map((s: { href: string }) => s.href), ['OEBPS/ch1.xhtml', 'OEBPS/ch2.xhtml', 'OEBPS/ch3.xhtml', 'OEBPS/ch4.xhtml', 'OEBPS/ch5.xhtml', 'OEBPS/ch6.xhtml'], 'spine hrefs relative to root');
@@ -36,7 +36,7 @@ suite('EPUB fixture (generated guide)', () => {
   matchTocToSpine(nav, p);
   eq(nav.length, 6, 'nav toc entries');
   eq(nav.map((e: { title: string; chapter: number }) => `${e.title}@${e.chapter}`),
-    ['欢迎使用棱镜阅读@0', '导入你的第一本书@1', '阅读与排版@2', '划线、批注与导出@3', '文件夹书库与备份@4', '常见问题@5'], 'nav toc mapped to spine index');
+    ['欢迎使用棱镜阅读器@0', '导入你的第一本书@1', '阅读与排版@2', '划线、批注与导出@3', '文件夹书库与备份@4', '常见问题@5'], 'nav toc mapped to spine index');
 
   const ncx = parseNcxToc(map['OEBPS/toc.ncx'], 'OEBPS');
   matchTocToSpine(ncx, p);
@@ -63,7 +63,9 @@ suite('EPUB fixture (generated guide)', () => {
 
 suite('parseOpf edge cases', () => {
   const fallback = `<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
-    <metadata><meta name="cover" content="img1"/></metadata>
+    <metadata><meta name="cover" content="img1"/>
+      <dc:subject>历史</dc:subject><dc:subject>技术</dc:subject><dc:subject>历史</dc:subject>
+    </metadata>
     <manifest>
       <item id="img1" href="cOVER.PNG" media-type="image/png"/>
       <item id="a" href="a.html" media-type="application/xhtml+xml"/>
@@ -73,6 +75,7 @@ suite('parseOpf edge cases', () => {
   const pkg = parseOpf(fallback) as EpubPackage;
   eq(pkg.spine.length, 1, 'dangling itemref skipped');
   eq(pkg.metadata.title, '未命名', 'missing title fallback');
+  eq(pkg.metadata.subjects, ['历史', '技术', '历史'], 'dc:subject collected (clean later at import)');
   eq(pkg.cover, 'cOVER.PNG', 'cover via meta name=cover');
   relativizePackage(pkg, 'content.opf');
   eq(pkg.opfDir, '', 'opf at root');
@@ -83,4 +86,11 @@ suite('parseOpf edge cases', () => {
     <spine><itemref idref="a"/></spine></package>`;
   const p2 = parseOpf(nameOnly) as EpubPackage;
   eq(p2.cover, 'pics/book_cover.jpeg', 'cover fallback by file name');
+});
+
+suite('NCX labels survive XML name lowercasing', () => {
+  const ncx = '<?xml version="1.0"?><ncx xmlns="http://www.daisy.org/z3986/2005/ncx/"><navMap><navPoint id="n1"><navLabel><text>第一卷</text></navLabel><content src="Text/one.xhtml"/></navPoint></navMap></ncx>';
+  const toc = parseNcxToc(ncx, 'OEBPS');
+  eq(toc.length, 1, 'one nav point');
+  eq(toc[0].title, '第一卷', 'NCX label is not 未命名');
 });

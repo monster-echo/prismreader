@@ -7,6 +7,7 @@ import { AppConstants } from '../common/Constants';
 import { ThemeManager } from '../common/ThemeManager';
 import { ThemeMode } from '../book/Model';
 import { AppStore } from '../services/AppStore';
+import { TtsController } from '../services/TtsController';
 
 const DOMAIN = 0x0001;
 
@@ -96,6 +97,10 @@ export default class EntryAbility extends UIAbility {
     if (uri) {
       AppStore.getInstance().handleIncomingFile(uri);
     }
+    const bookId = want.parameters ? want.parameters['bookId'] : undefined;
+    if (typeof bookId === 'string' && bookId.length > 0) {
+      AppStore.getInstance().openRequest = bookId;
+    }
   }
 
   private async flushIntents(): Promise<void> {
@@ -153,6 +158,7 @@ export default class EntryAbility extends UIAbility {
 
     AppStore.getInstance().init(this.context).then(async (): Promise<void> => {
       this.storeReady = true;
+      TtsController.getInstance().init(this.context, AppStore.getInstance());
       ThemeManager.applyMode(AppStore.getInstance().settings.themeMode);
       await this.flushIntents();
     }).catch((e: Error): void => {
@@ -180,9 +186,13 @@ export default class EntryAbility extends UIAbility {
   }
 
   onBackground(): void {
-    // 切后台 / 锁屏：阅读进度与时长立刻落盘
+    // 切后台 / 锁屏：阅读进度与时长立刻落盘；朗读继续（后台音频任务 + AVSession）
     AppStore.getInstance().flushProgress().catch((): void => {});
     AppStore.getInstance().flushStats().catch((): void => {});
+  }
+
+  onDestroy(): void {
+    TtsController.getInstance().stop();
   }
 
   onWindowStageDestroy(): void {

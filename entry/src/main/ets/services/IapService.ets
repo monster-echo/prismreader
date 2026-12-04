@@ -21,7 +21,12 @@ export interface IapActionResult {
 
 export interface IapCatalog {
   item: IapProductDisplay;
+  /** true 表示价格与商品名来自应用市场，可以展示 */
   fromStore: boolean;
+  /** true 表示当前设备 / 账号可以调起收银台 */
+  available: boolean;
+  /** 查询失败时给用户看的一句话；空串表示正常 */
+  error: string;
 }
 
 /** 接口返回的原始订单数据：新 API 只有 jwsPurchaseOrder，旧 API 是扁平 JSON。 */
@@ -52,7 +57,8 @@ interface OrderView {
 }
 
 const TAG = 'PrismReaderIap';
-const UNSUPPORTED_MSG = '暂不可用';
+const UNSUPPORTED_MSG = '当前设备不支持应用内购买';
+const GOODS_MISSING_MSG = '商品暂不可用，请稍后重试';
 
 /** queryPurchases 分页上限：个人账号的买断订单远小于 5×100 条。 */
 const MAX_QUERY_PAGES = 5;
@@ -60,7 +66,7 @@ const MAX_QUERY_PAGES = 5;
 function defaultProduct(): IapProductDisplay {
   const item: IapProductDisplay = {
     productId: AppConstants.IAP_PRO,
-    title: '棱镜阅读 Pro',
+    title: '棱镜阅读器 Pro',
     priceText: AppConstants.PRO_PRICE_TEXT,
     originalPriceText: '',
     description: '一次买断，永久解锁全部 Pro 功能，手机 / 平板 / 鸿蒙电脑三端通用'
@@ -81,12 +87,11 @@ export class IapService {
     }
   }
 
-  /** 查应用市场上的商品；查不到或设备不支持时 fromStore=false，只回本地占位价。 */
+  /** 查应用市场上的商品；查不到时 available=false，页面据此禁用购买并给出重试提示。 */
   static async queryProducts(context: common.UIAbilityContext): Promise<IapCatalog> {
-    const fallback: IapCatalog = { item: defaultProduct(), fromStore: false };
     if (!IapService.isSupported()) {
       hilog.info(0x0001, TAG, 'queryProducts skipped: IAP unsupported on this device');
-      return fallback;
+      return { item: defaultProduct(), fromStore: false, available: false, error: UNSUPPORTED_MSG };
     }
     try {
       const param: iap.QueryProductsParameter = {
@@ -95,25 +100,30 @@ export class IapService {
       };
       const products = await iap.queryProducts(context, param);
       if (!products || products.length === 0) {
-        hilog.warn(0x0001, TAG, 'queryProducts returned empty list');
-        return fallback;
+        hilog.warn(0x0001, TAG, 'queryProducts empty product=%{public}s', AppConstants.IAP_PRO);
+        return { item: defaultProduct(), fromStore: false, available: false, error: GOODS_MISSING_MSG };
       }
       const matched = products.find((p: iap.Product): boolean => p.id === AppConstants.IAP_PRO);
-      if (!matched) return fallback;
+      if (!matched) {
+        hilog.warn(0x0001, TAG, 'queryProducts missing product=%{public}s count=%{public}d',
+          AppConstants.IAP_PRO, products.length);
+        return { item: defaultProduct(), fromStore: false, available: false, error: GOODS_MISSING_MSG };
+      }
       const hasPromo = matched.originalMicroPrice > 0 && matched.microPrice > 0 &&
         matched.originalMicroPrice > matched.microPrice;
       const item: IapProductDisplay = {
         productId: AppConstants.IAP_PRO,
-        title: matched.name || '棱镜阅读 Pro',
+        title: matched.name || '棱镜阅读器 Pro',
         priceText: matched.localPrice || AppConstants.PRO_PRICE_TEXT,
         originalPriceText: hasPromo && matched.originalLocalPrice ? matched.originalLocalPrice : '',
         description: matched.description || ''
       };
-      const catalog: IapCatalog = { item: item, fromStore: true };
-      return catalog;
+      return { item: item, fromStore: true, available: true, error: '' };
     } catch (e) {
-      hilog.warn(0x0001, TAG, 'queryProducts failed: %{public}s', IapService.errText(e));
-      return fallback;
+      const msg = IapService.friendlyError(e);
+      hilog.warn(0x0001, TAG, 'queryProducts failed product=%{public}s err=%{public}s',
+        AppConstants.IAP_PRO, IapService.errText(e));
+      return { item: defaultProduct(), fromStore: false, available: false, error: msg };
     }
   }
 
@@ -141,9 +151,10 @@ export class IapService {
         return { success: false, message: '支付未完成或已撤销' };
       }
       await IapService.finishOrder(context, payload.purchaseToken, payload.purchaseOrderId);
-      return { success: true, message: '已解锁棱镜阅读 Pro' };
+      return { success: true, message: '已解锁棱镜阅读器 Pro' };
     } catch (e) {
-      hilog.error(0x0001, TAG, 'purchase failed err=%{public}s', IapService.errText(e));
+      hilog.error(0x0001, TAG, 'purchase failed product=%{public}s err=%{public}s',
+        AppConstants.IAP_PRO, IapService.errText(e));
       return { success: false, message: `支付未完成：${IapService.friendlyError(e)}` };
     }
   }
@@ -267,21 +278,27 @@ export class IapService {
   private static friendlyError(e: Object): string {
     const code: number | undefined = (e as BusinessError)?.code;
     switch (code) {
+      case 401: return '支付参数错误，请更新应用后重试';
       case 801: return UNSUPPORTED_MSG;
       case 1001860000: return '已取消支付';
+      case 1001860001: return '支付服务异常，请稍后重试';
       case 1001860002: return '应用未授权，请通过华为应用市场安装后重试';
       case 1001860003: return '商品信息无效，请稍后重试';
       case 1001860004: return '操作过于频繁，请稍后重试';
       case 1001860005: return '网络异常，请检查网络后重试';
       case 1001860007: return '当前地区暂未上架该商品';
       case 1001860050: return '请先登录华为账号';
+      case 1001860051: return '当前华为账号已拥有该商品，请点「恢复购买」';
       case 1001860054: return '当前账号所在国家或地区不支持应用内购买';
+      case 1001860056: return '当前华为账号暂不可购买，请稍后重试';
+      case 1001860059: return '优惠信息已失效，请稍后重试';
+      case 1001860060: return '支付签名校验失败，请更新应用后重试';
       default: break;
     }
     if (code !== undefined) {
-      return `内购服务暂不可用（${code}）`;
+      return `支付服务暂不可用（${code}）`;
     }
-    return '内购服务不可用，请更新系统后重试';
+    return '支付服务不可用，请更新系统后重试';
   }
 
   private static errText(e: Object): string {

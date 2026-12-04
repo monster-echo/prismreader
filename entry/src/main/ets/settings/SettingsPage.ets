@@ -1,4 +1,7 @@
+import { Colors } from '../common/Colors';
+import { bundleManager } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
+import { DEBUG } from 'BuildProfile';
 import { promptAction } from '@kit.ArkUI';
 import { formatDate } from '../book/Model';
 import { BackupBundle, previewBackup } from '../book/BackupFormat';
@@ -15,10 +18,21 @@ export struct SettingsPage {
 
   @Local store: AppStore = AppStore.getInstance();
   @Local restoreOpen: boolean = false;
+  @Local section: string = '';
   @Local pending: BackupBundle | null = null;
   @Local previewLine: string = '';
   @Local versionTaps: number = 0;
   @Local tapTimer: number = -1;
+  @Local version: string = '1.2.0';
+
+  aboutToAppear(): void {
+    try {
+      const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+      if (info.versionName) this.version = info.versionName;
+    } catch (_e) {
+      // 预览器 / 宿主测试拿不到包信息时用 AppScope 里的版本兜底
+    }
+  }
 
   private push(url: string, params?: Object): void {
     if (params) {
@@ -58,7 +72,7 @@ export struct SettingsPage {
       const res = await promptAction.showDialog({
         title: '用备份覆盖本地数据？',
         message: '书架上现有的分组、进度与笔记会被备份里的内容替换。书籍文件不会删除，之后重新导入即可按哈希接回。',
-        buttons: [{ text: '覆盖', color: '#C81E1E' }, { text: '取消', color: '#6B7280' }]
+        buttons: [{ text: '覆盖', color: Colors.danger }, { text: '取消', color: Colors.slate400 }]
       });
       if (res.index !== 0) return;
     }
@@ -69,6 +83,10 @@ export struct SettingsPage {
   }
 
   private tapVersion(): void {
+    // 诊断页只服务开发：release 包里连点不响应
+    if (!DEBUG) {
+      return;
+    }
     this.versionTaps++;
     if (this.tapTimer >= 0) clearTimeout(this.tapTimer);
     this.tapTimer = setTimeout((): void => {
@@ -103,8 +121,8 @@ export struct SettingsPage {
         Row({ space: 6 }) {
           SymbolGlyph($r('sys.symbol.crown_fill'))
             .fontSize(17)
-            .fontColor(['#FDE68A'])
-          Text(this.store.isPro ? '棱镜阅读 Pro' : '解锁棱镜阅读 Pro')
+            .fontColor([Colors.goldLight])
+          Text(this.store.isPro ? '棱镜阅读器 Pro' : '解锁棱镜阅读器 Pro')
             .fontSize(18)
             .fontWeight(FontWeight.Bold)
             .fontColor(Color.White)
@@ -116,7 +134,7 @@ export struct SettingsPage {
           .fontColor(Color.White)
           .maxLines(2)
         if (!this.store.isPro) {
-          Text(`${AppConstants.PRO_PRICE_TEXT} 一次买断 · 三端通用`)
+          Text('一次买断 · 三端通用')
             .fontSize(12)
             .fontWeight(FontWeight.Medium)
             .fontColor(Color.White)
@@ -137,8 +155,8 @@ export struct SettingsPage {
     .linearGradient({
       angle: 135,
       colors: this.store.isPro
-        ? [['#7C4A08', 0.0], ['#9A6A12', 1.0]]
-        : [['#182442', 0.0], ['#25428A', 1.0]]
+        ? [[Colors.goldDeep, 0.0], [Colors.gold, 1.0]]
+        : [[Colors.navyDeep, 0.0], [Colors.navy, 1.0]]
     })
     .onClick((): void => this.onOpenPro())
   }
@@ -196,27 +214,71 @@ export struct SettingsPage {
       })
   }
 
-  build() {
-    Scroll() {
-      Column() {
-        Text('我的')
-          .fontSize(26)
-          .fontWeight(FontWeight.Bold)
-          .fontColor($r('app.color.text_primary'))
+  @Builder
+  hub() {
+    Column() {
+      Text('我的')
+        .fontSize(26)
+        .fontWeight(FontWeight.Bold)
+        .fontColor($r('app.color.text_primary'))
         .width('100%')
         .padding({ top: 8, bottom: 12 })
 
-        this.proCard()
+      this.proCard()
 
+      Column() {
+        SettingsNavRow({
+          label: '外观', value: '主题 · 字体 · 排版', last: false,
+          onTap: (): void => { this.section = 'appearance'; }
+        })
+        SettingsNavRow({
+          label: '数据', value: '备份与恢复', last: false,
+          onTap: (): void => { this.section = 'data'; }
+        })
+        SettingsNavRow({
+          label: '关于', value: '协议 · 联系 · 版本', last: true,
+          onTap: (): void => { this.section = 'about'; }
+        })
+      }
+      .width('100%')
+      .borderRadius(14)
+      .backgroundColor($r('app.color.bg_secondary'))
+      .border({ width: 0.8, color: $r('app.color.border_subtle') })
+      .margin({ top: 16 })
+
+      Row().height(24)
+    }
+    .width('100%')
+  }
+
+  @Builder
+  sectionHeader(title: string) {
+    Row({ space: 6 }) {
+      SymbolGlyph($r('sys.symbol.chevron_left'))
+        .fontSize(20)
+        .fontColor([$r('app.color.text_primary')])
+      Text(title)
+        .fontSize(20)
+        .fontWeight(FontWeight.Bold)
+        .fontColor($r('app.color.text_primary'))
+    }
+    .width('100%')
+    .height(44)
+    .onClick((): void => { this.section = ''; })
+    .accessibilityText('返回设置')
+  }
+
+  @Builder
+  sectionView() {
+    Column() {
+      if (this.section === 'appearance') {
+        this.sectionHeader('外观')
         SectionLabel({ title: '阅读偏好' })
         this.appearance()
-
         Column() {
           SettingsNavRow({
             label: '字体管理', value: this.fontName(), pro: !this.store.isPro, last: true,
-            onTap: (): void => {
-              this.push('pages/FontManagerPage');
-            }
+            onTap: (): void => { this.push('pages/FontManagerPage'); }
           })
         }
         .width('100%')
@@ -224,41 +286,34 @@ export struct SettingsPage {
         .backgroundColor($r('app.color.bg_secondary'))
         .border({ width: 0.8, color: $r('app.color.border_subtle') })
         .margin({ top: 12 })
-
+      } else if (this.section === 'data') {
+        this.sectionHeader('数据')
         SectionLabel({ title: '数据自主' })
         Column() {
           SettingsNavRow({
             label: '导出备份', value: '进度 · 书签 · 笔记',
-            onTap: (): void => {
-              this.exportBackup();
-            }
+            onTap: (): void => { this.exportBackup(); }
           })
           SettingsNavRow({
-            label: '从备份恢复', value: '合并或覆盖',
-            last: true, onTap: (): void => {
-              this.pickBackup();
-            }
+            label: '从备份恢复', value: '合并或覆盖', last: true,
+            onTap: (): void => { this.pickBackup(); }
           })
         }
         .width('100%')
         .borderRadius(14)
         .backgroundColor($r('app.color.bg_secondary'))
         .border({ width: 0.8, color: $r('app.color.border_subtle') })
-
-        SectionLabel({ title: '关于' })
+      } else {
+        this.sectionHeader('关于')
         Column() {
+          SettingsNavRow({ label: '隐私政策', onTap: (): void => this.openLegal('privacy') })
+          SettingsNavRow({ label: '用户协议', onTap: (): void => this.openLegal('agreement') })
           SettingsNavRow({
-            label: '隐私政策', onTap: (): void => this.openLegal('privacy')
-          })
-          SettingsNavRow({
-            label: '用户协议', onTap: (): void => this.openLegal('agreement')
-          })
-          SettingsNavRow({
-            label: '联系开发者', value: AppConstants.SUPPORT_EMAIL,
+            label: '联系开发者', value: AppConstants.SUPPORT_EMAIL, action: '复制', chevron: false,
             onTap: (): void => this.copyEmail()
           })
           SettingsNavRow({
-            label: '版本', value: '1.0.0', last: true,
+            label: '版本', value: this.version, last: true, chevron: DEBUG,
             onTap: (): void => this.tapVersion()
           })
         }
@@ -266,8 +321,20 @@ export struct SettingsPage {
         .borderRadius(14)
         .backgroundColor($r('app.color.bg_secondary'))
         .border({ width: 0.8, color: $r('app.color.border_subtle') })
+      }
+      Row().height(24)
+    }
+    .width('100%')
+  }
 
-        Row().height(24)
+  build() {
+    Scroll() {
+      Column() {
+        if (this.section === '') {
+          this.hub()
+        } else {
+          this.sectionView()
+        }
       }
       .width('100%')
       .padding({ left: 16, right: 16 })
@@ -279,9 +346,9 @@ export struct SettingsPage {
     .align(Alignment.TopStart)
     .backgroundColor($r('app.color.bg_primary'))
     .bindSheet($$this.restoreOpen, this.restoreSheet(), {
-      height: 320,
+      detents: [SheetSize.FIT_CONTENT, SheetSize.LARGE],
       showClose: false,
-      dragBar: false,
+      dragBar: true,
       backgroundColor: $r('app.color.bg_elevated')
     })
   }

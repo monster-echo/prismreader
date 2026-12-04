@@ -1,6 +1,6 @@
 /** 单测里只用到 node 的几个内置模块；仓库不装 @types/node，这里给最小声明。 */
 declare const require: (id: string) => any;
-declare const process: { argv: string[]; exit(code: number): void; exitCode?: number };
+declare const process: { argv: string[]; cwd(): string; exit(code: number): void; exitCode?: number };
 
 interface TestBuffer {
   length: number;

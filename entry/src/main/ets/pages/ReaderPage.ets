@@ -1,3 +1,4 @@
+import { Colors } from '../common/Colors';
 import { common } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { KeyCode } from '@kit.InputKit';
@@ -8,6 +9,8 @@ import { ThemeManager } from '../common/ThemeManager';
 import { AppStore } from '../services/AppStore';
 import { BookLoader, OpenedBook } from '../services/BookLoader';
 import { FontManager, FontOption } from '../services/FontManager';
+import { VariantService } from '../services/VariantService';
+import { TtsController } from '../services/TtsController';
 import { ReaderContent } from '../reader/ReaderContent';
 import {
   MarksSheet,
@@ -21,6 +24,9 @@ import {
 import { ReaderSession } from '../reader/ReaderSession';
 import { ReaderThemes } from '../reader/ReaderThemes';
 import { PdfContent, PdfSheets } from '../pdf/PdfContent';
+import { TtsPanel } from '../components/TtsPanel';
+import { FeedItemRecord, FeedRecord } from '../feeds/FeedModel';
+import { FeedStore } from '../feeds/FeedStore';
 
 const TAG = 'PrismReaderPage';
 /**
@@ -49,8 +55,9 @@ function log(msg: string, e?: Object): void {
 struct ToolItemView {
   @Param @Require symbol: Resource = $r('sys.symbol.bookmark');
   @Param label: string = '';
-  @Param ink: string = '#1A1D24';
-  @Param sub: string = '#525B6B';
+  @Param ink: string = Colors.inkDeep;
+  @Param sub: string = Colors.slate450;
+  @Param available: boolean = true;
   @Param onTap: () => void = (): void => {};
 
   build() {
@@ -65,6 +72,8 @@ struct ToolItemView {
     .layoutWeight(1)
     .height(56)
     .justifyContent(FlexAlign.Center)
+    .opacity(this.available ? 1 : 0.35)
+    .enabled(this.available)
     .onClick((): void => this.onTap())
     .accessibilityText(this.label)
   }
@@ -91,6 +100,7 @@ struct ReaderPage {
   @Local fontOptions: FontOption[] = [];
   @Local screenBrightness: number = -1;
   @Local theme: ReaderTheme = ReaderThemes.ALL[1];
+  @Local tts: TtsController = TtsController.getInstance();
   @Local pendingQuery: string = '';
   @Local pdfTurnTick: number = 0;
   @Local pdfTurnDir: number = 1;
@@ -107,9 +117,19 @@ struct ReaderPage {
   /** 从笔记 / 搜索进入时要落到的位置；-1 表示沿用上次阅读位置 */
   private startChapter: number = -1;
   private startOffset: number = -1;
+  /** 非空 = 订阅文章模式：不走 BookLoader，正文由 FeedStore 抓取并缓存 */
+  private articleId: string = '';
+  private articleLink: string = '';
 
   aboutToAppear(): void {
     const params = this.getUIContext().getRouter().getParams() as ReaderLaunchParams | undefined;
+    this.articleId = params && params.articleId ? params.articleId : '';
+    if (this.articleId) {
+      this.enterImmersive();
+      this.loadFonts();
+      this.openArticleFlow();
+      return;
+    }
     const bookId = params ? params.bookId : '';
     if (params && typeof params.chapter === 'number' && typeof params.start === 'number') {
       this.startChapter = params.chapter;
@@ -127,9 +147,62 @@ struct ReaderPage {
     this.openBook();
   }
 
+  @Monitor('tts.sentenceKey')
+  onTtsSentence(): void {
+    this.syncTts();
+  }
+
+  @Monitor('tts.active')
+  onTtsActive(): void {
+    if (!this.tts.active) {
+      this.session.clearSpeaking();
+      return;
+    }
+    this.syncTts();
+  }
+
+  private openTts(): void {
+    if (!this.book) return;
+    if (this.articleId) {
+      this.showToast('订阅文章暂不支持听书');
+      return;
+    }
+    this.openSheet('tts');
+    if (this.tts.active && this.tts.bookId === this.book.id) return;
+    const chapter = this.isPdf() ? this.pdfPage : this.session.chapterIndex;
+    const page = this.session.currentPage();
+    const start = this.isPdf() || !page ? 0 : page.startOffset;
+    this.tts.startAt(this.book, chapter, start).catch((e: Error): void => {
+      log('tts start failed', e);
+    });
+  }
+
+  private syncTts(): void {
+    if (!this.tts.active || !this.book || this.tts.bookId !== this.book.id) {
+      this.session.clearSpeaking();
+      return;
+    }
+    if (this.isPdf()) {
+      if (this.tts.chapterIndex >= 0 && this.pdfJump !== this.tts.chapterIndex) {
+        this.pdfJump = this.tts.chapterIndex;
+      }
+      return;
+    }
+    this.session.setSpeaking(this.tts.chapterIndex, this.tts.sentenceStart, this.tts.sentenceEnd);
+    const page = this.session.currentPage();
+    const outside = !page || this.session.chapterIndex !== this.tts.chapterIndex ||
+      this.tts.sentenceStart < page.startOffset || this.tts.sentenceStart >= page.endOffset;
+    if (outside) {
+      this.session.goTo(this.tts.chapterIndex, this.tts.sentenceStart).catch((e: Error): void => {
+        log('tts goTo failed', e);
+      });
+    }
+  }
+
   aboutToDisappear(): void {
     this.stopTick();
     this.saveProgress(true);
+    if (this.articleId) FeedStore.getInstance().flushProgress().catch((): void => {});
     this.leaveImmersive();
     this.session.release();
     if (this.opened && this.opened.pdf) {
@@ -140,6 +213,7 @@ struct ReaderPage {
   onPageHide(): void {
     // 切到后台 / 锁屏：进度立刻落盘
     this.saveProgress(true);
+    FeedStore.getInstance().flushProgress().catch((): void => {});
     this.store.flushProgress().catch((): void => {});
     this.store.flushStats().catch((): void => {});
   }
@@ -147,6 +221,7 @@ struct ReaderPage {
   onPageShow(): void {
     if (this.status === 'ready') {
       this.startTick();
+      this.syncTts();
       // 从字体管理返回：字体列表与当前字体可能变了，重新加载并保持阅读位置
       const before = this.store.settings.fontFamily;
       this.loadFonts().then((): void => {
@@ -247,7 +322,7 @@ struct ReaderPage {
   }
 
   private applyThemeToWindow(): void {
-    ThemeManager.setReaderImmersive(true, this.theme.paper, this.theme.dark ? '#F3F4F6' : '#16181D');
+    ThemeManager.setReaderImmersive(true, this.theme.paper, this.theme.dark ? Colors.inkOnNight : Colors.ink);
   }
 
   // ------------------------------------------------------------------ 打开
@@ -261,6 +336,11 @@ struct ReaderPage {
     const s = this.store.settings;
     const d = this.getUIContext().vp2px(1);
     this.theme = resolveReaderTheme(s);
+    const ctx = this.ctx();
+    if (ctx) {
+      VariantService.init(ctx);
+    }
+    this.session.setVariant(VariantService.dictFor(s.variant));
     this.session.setTheme(this.theme);
     this.session.applyTypography({
       fontPx: s.fontSizeVp * d,
@@ -272,6 +352,81 @@ struct ReaderPage {
       ink: this.theme.ink,
       sub: this.theme.sub
     }, s.fontFamily, s.customFonts);
+  }
+
+  private articleBook(item: FeedItemRecord, feed: FeedRecord): BookRecord {
+    return {
+      id: 'feed:' + item.id,
+      title: item.title,
+      author: item.author || feed.title,
+      format: 'txt',
+      uri: '',
+      localPath: '',
+      fileHash: '',
+      fileSize: 0,
+      coverPath: '',
+      description: feed.title,
+      subjects: ['订阅'],
+      groupIds: [],
+      progress: item.progress,
+      locator: { chapter: 0, start: item.position, page: 0, excerpt: '' },
+      chapterTitle: '',
+      totalReadMs: 0,
+      lastReadAt: Date.now(),
+      addedAt: item.fetchedAt,
+      finished: false,
+      fromFolder: false,
+      missing: false
+    };
+  }
+
+  private async openArticleFlow(): Promise<void> {
+    const ctx = this.ctx();
+    if (!ctx) {
+      this.status = 'error';
+      this.error = '应用没有初始化';
+      return;
+    }
+    this.status = 'loading';
+    this.error = '';
+    const feeds = FeedStore.getInstance();
+    try {
+      await feeds.init(this.store);
+      const item = feeds.findItem(this.articleId);
+      if (!item) {
+        this.status = 'error';
+        this.error = '这篇文章不在订阅列表里';
+        return;
+      }
+      const feed = feeds.findFeed(item.feedId);
+      if (!feed) {
+        this.status = 'error';
+        this.error = '订阅源不存在';
+        return;
+      }
+      this.articleLink = item.link;
+      this.book = this.articleBook(item, feed);
+      const opened = await feeds.openArticle(this.articleId);
+      if (!opened.source) {
+        this.status = 'error';
+        this.error = opened.error || '正文抓取失败';
+        return;
+      }
+      const fresh = opened.item ? opened.item : item;
+      this.articleLink = fresh.link || item.link;
+      const book = this.articleBook(fresh, feed);
+      this.book = book;
+      this.startChapter = 0;
+      this.startOffset = fresh.position;
+      this.opened = { kind: 'text', text: opened.source, pdf: null, error: '', needPassword: false };
+      this.session.attach(book, opened.source, this.store);
+      this.applyTypography();
+      this.tryShow();
+    } catch (e) {
+      log('open article failed', e);
+      this.status = 'error';
+      this.error = e instanceof Error ? e.message : '文章打不开';
+    }
   }
 
   private async openBook(): Promise<void> {
@@ -367,6 +522,10 @@ struct ReaderPage {
     if (!force && key === this.lastSavedKey) return;
     this.lastSavedKey = key;
     const loc = this.session.currentLocator();
+    if (this.articleId) {
+      FeedStore.getInstance().saveProgress(this.articleId, loc.start, this.session.progress);
+      return;
+    }
     this.store.reportProgress(book.id, loc, this.session.chapterTitle, this.session.progress, 0);
   }
 
@@ -427,7 +586,7 @@ struct ReaderPage {
   }
 
   private requestPro(feature: string): void {
-    this.showToast(`${feature}属于 Pro 功能（¥28 一次买断，三端通用）`);
+    this.showToast(`${feature}属于 Pro 功能（一次买断，三端通用）`);
   }
 
   private setBrightness(v: number): void {
@@ -437,8 +596,18 @@ struct ReaderPage {
     }
   }
 
+  private openOriginal(): void {
+    const ctx = this.ctx();
+    if (!ctx || !this.articleLink) return;
+    ctx.startAbility({
+      action: 'ohos.want.action.viewData',
+      uri: this.articleLink
+    }).catch((): void => this.showToast('没有可打开原文的浏览器'));
+  }
+
   private exit(): void {
     this.saveProgress(true);
+    FeedStore.getInstance().flushProgress().catch((): void => {});
     this.store.flushProgress().catch((): void => {});
     this.getUIContext().getRouter().back();
   }
@@ -451,6 +620,16 @@ struct ReaderPage {
 
   private pdfPages(): number {
     return this.opened && this.opened.pdf ? this.opened.pdf.pageCount : 0;
+  }
+
+  /** PDF 页脚翻页按钮：不依赖手势，点击就能看上一页/下一页。 */
+  private pdfGo(delta: number): void {
+    const total = this.pdfPages();
+    if (total <= 0) return;
+    const next = Math.max(0, Math.min(total - 1, this.pdfPage + delta));
+    if (next === this.pdfPage) return;
+    this.pdfPage = next;
+    this.pdfJump = next;
   }
 
   /** 页脚左侧：章节序号 · 全书进度（单章书只显示进度）。 */
@@ -479,7 +658,7 @@ struct ReaderPage {
         .height(44)
         .padding(14)
         .onClick(() => this.exit())
-        .accessibilityText('返回书架')
+        .accessibilityText(this.articleId ? '返回订阅' : '返回书架')
       Column({ space: 1 }) {
         Text(this.book ? this.book.title : '')
           .fontSize(15)
@@ -487,7 +666,7 @@ struct ReaderPage {
           .fontColor(this.theme.ink)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        if (this.opened && this.opened.text && this.session.chapterTitle) {
+        if (this.opened && this.opened.text && this.session.chapterTitle && this.session.chapterCount > 1) {
           Text(this.session.chapterTitle)
             .fontSize(12)
             .fontColor(this.theme.sub)
@@ -502,6 +681,14 @@ struct ReaderPage {
       }
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Start)
+      if (this.articleId && this.articleLink) {
+        Text('原文')
+          .fontSize(12)
+          .fontColor(this.theme.sub)
+          .padding({ left: 8, right: 8, top: 12, bottom: 12 })
+          .onClick((): void => this.openOriginal())
+          .accessibilityText('在浏览器打开原文')
+      }
       if (this.opened && this.opened.text) {
         SymbolGlyph(this.session.isBookmarked({ chapter: this.session.chapterIndex, page: this.session.pageIndex })
           ? $r('sys.symbol.bookmark_fill') : $r('sys.symbol.bookmark'))
@@ -531,34 +718,62 @@ struct ReaderPage {
   bottomBar() {
     Column({ space: 4 }) {
       if (this.isPdf()) {
-        Row({ space: 10 }) {
+        Row({ space: 8 }) {
+          SymbolGlyph($r('sys.symbol.chevron_left'))
+            .fontSize(22)
+            .fontColor([this.pdfPage > 0 ? this.theme.ink : this.theme.sub])
+            .width(36)
+            .height(36)
+            .enabled(this.pdfPage > 0)
+            .onClick((): void => this.pdfGo(-1))
+            .accessibilityText('上一页')
           Text(`${this.pdfPage + 1}`).fontSize(12).fontColor(this.theme.sub)
           Progress({ value: this.pdfPage + 1, total: Math.max(1, this.pdfPages()), type: ProgressType.Linear })
             .layoutWeight(1)
-            .color(this.theme.dark ? '#7FA8F8' : '#2563EB')
+            .color(this.theme.dark ? Colors.blueSoft : Colors.blue)
             .backgroundColor(this.theme.line)
             .style({ strokeWidth: 2, enableSmoothEffect: false })
             .padding({ top: 12, bottom: 12 })
           Text(`${this.pdfPages()}`).fontSize(12).fontColor(this.theme.sub)
+          SymbolGlyph($r('sys.symbol.chevron_right'))
+            .fontSize(22)
+            .fontColor([this.pdfPage + 1 < this.pdfPages() ? this.theme.ink : this.theme.sub])
+            .width(36)
+            .height(36)
+            .enabled(this.pdfPage + 1 < this.pdfPages())
+            .onClick((): void => this.pdfGo(1))
+            .accessibilityText('下一页')
         }
         .width('100%')
         .padding({ left: 16, right: 16 })
       } else if (this.opened && this.opened.text && this.session.pageCount > 1) {
         Row({ space: 10 }) {
-          Text('上一章')
+          Text(this.articleId ? '上一页' : '上一章')
             .fontSize(11)
             .fontColor(this.theme.sub)
-            .onClick(() => this.session.goTo(this.session.chapterIndex - 1, 0))
+            .onClick((): void => {
+              if (this.articleId) {
+                this.session.step(-1).catch((): void => {});
+              } else {
+                this.session.goTo(this.session.chapterIndex - 1, 0).catch((): void => {});
+              }
+            })
           Progress({ value: this.session.pageIndex + 1, total: this.session.pageCount, type: ProgressType.Linear })
             .layoutWeight(1)
-            .color(this.theme.dark ? '#7FA8F8' : '#2563EB')
+            .color(this.theme.dark ? Colors.blueSoft : Colors.blue)
             .backgroundColor(this.theme.line)
             .style({ strokeWidth: 2, enableSmoothEffect: false })
             .padding({ top: 10, bottom: 10 })
-          Text('下一章')
+          Text(this.articleId ? '下一页' : '下一章')
             .fontSize(11)
             .fontColor(this.theme.sub)
-            .onClick(() => this.session.goTo(this.session.chapterIndex + 1, 0))
+            .onClick((): void => {
+              if (this.articleId) {
+                this.session.step(1).catch((): void => {});
+              } else {
+                this.session.goTo(this.session.chapterIndex + 1, 0).catch((): void => {});
+              }
+            })
         }
         .width('100%')
         .padding({ left: 16, right: 16 })
@@ -582,7 +797,7 @@ struct ReaderPage {
           })
           ToolItemView({
             symbol: $r('sys.symbol.rectangle_on_rectangle'),
-            label: this.store.settings.pdfCrop ? '取消切白边' : '切白边', ink: this.theme.ink, sub: this.theme.sub,
+            label: this.store.settings.pdfCrop ? '还原' : '白边', ink: this.theme.ink, sub: this.theme.sub,
             onTap: (): void => {
               if (!this.isProFeature('PDF 智能切白边')) return;
               this.store.settings.pdfCrop = !this.store.settings.pdfCrop;
@@ -590,12 +805,24 @@ struct ReaderPage {
               this.showToast(this.store.settings.pdfCrop ? '已开启切白边（每页首次显示时自动分析）' : '已关闭切白边');
             }
           })
+          if (!this.articleId) {
+            ToolItemView({
+              symbol: $r('sys.symbol.speaker_wave_2'),
+              label: this.tts.active && this.tts.bookId === (this.book ? this.book.id : '') ? '朗读中' : '听书',
+              ink: this.tts.active ? ReaderThemes.accent(this.theme) : this.theme.ink,
+              sub: this.tts.active ? ReaderThemes.accent(this.theme) : this.theme.sub,
+              available: canIUse('SystemCapability.AI.TextToSpeech'),
+              onTap: (): void => this.openTts()
+            })
+          }
         }
         .width('100%')
       } else {
         Row() {
-          ToolItemView({ symbol: $r('sys.symbol.list_bullet'), label: '目录', ink: this.theme.ink, sub: this.theme.sub,
-            onTap: (): void => this.openSheet('toc') })
+          if (!this.articleId) {
+            ToolItemView({ symbol: $r('sys.symbol.list_bullet'), label: '目录', ink: this.theme.ink, sub: this.theme.sub,
+              onTap: (): void => this.openSheet('toc') })
+          }
           ToolItemView({ symbol: $r('sys.symbol.arrow_up_to_line'), label: '进度', ink: this.theme.ink, sub: this.theme.sub,
             onTap: (): void => this.openSheet('progress') })
           ToolItemView({ symbol: $r('sys.symbol.textformat'), label: '排版', ink: this.theme.ink, sub: this.theme.sub,
@@ -604,12 +831,22 @@ struct ReaderPage {
             onTap: (): void => this.openSheet('theme') })
           ToolItemView({ symbol: $r('sys.symbol.bookmark'), label: '笔记', ink: this.theme.ink, sub: this.theme.sub,
             onTap: (): void => this.openSheet('marks') })
+          if (!this.articleId) {
+            ToolItemView({
+              symbol: $r('sys.symbol.speaker_wave_2'),
+              label: this.tts.active && this.tts.bookId === (this.book ? this.book.id : '') ? '朗读中' : '听书',
+              ink: this.tts.active ? ReaderThemes.accent(this.theme) : this.theme.ink,
+              sub: this.tts.active ? ReaderThemes.accent(this.theme) : this.theme.sub,
+              available: canIUse('SystemCapability.AI.TextToSpeech'),
+              onTap: (): void => this.openTts()
+            })
+          }
         }
         .width('100%')
       }
     }
     .width('100%')
-    .padding({ top: 4, bottom: this.store.navBarVp + 6 })
+    .padding({ top: 4, bottom: 8 })
     .backgroundColor(this.theme.bar)
     .border({ width: { top: 0.6 }, color: this.theme.line })
   }
@@ -643,6 +880,8 @@ struct ReaderPage {
       })
     } else if (this.sheet === 'search') {
       SearchSheet({ session: this.session, theme: this.theme, initial: this.pendingQuery, onClose: () => this.closeSheet() })
+    } else if (this.sheet === 'tts') {
+      TtsPanel({ tts: this.tts, theme: this.theme, onClose: () => this.closeSheet() })
     } else if (this.sheet === 'marks' && this.opened && this.opened.text) {
       MarksSheet({ session: this.session, theme: this.theme, bookId: this.book ? this.book.id : '', onClose: () => this.closeSheet() })
     } else if (this.sheet === 'outline' || this.sheet === 'pdfProgress' || this.sheet === 'pdfSearch') {
@@ -690,6 +929,9 @@ struct ReaderPage {
     if (this.sheet === 'theme') {
       return 320;
     }
+    if (this.sheet === 'tts') {
+      return 560;
+    }
     return 350;
   }
 
@@ -718,7 +960,10 @@ struct ReaderPage {
         } else if (this.opened.text) {
           ReaderContent({
             session: this.session, settings: this.store.settings, barsVisible: this.barsVisible,
-            topPadVp: this.store.statusBarVp + PAGE_TOP_VP, bottomPadVp: this.store.navBarVp + FOOTER_VP,
+            topPadVp: this.store.statusBarVp + PAGE_TOP_VP,
+            bottomPadVp: this.store.settings.pageMode === 'scroll'
+              ? this.store.navBarVp + FOOTER_VP
+              : this.store.navBarVp,
             onToggleBars: (): void => this.toggleBars(),
             onViewport: (first: boolean): void => this.onViewport(first),
             onSearch: (q: string): void => {
@@ -756,7 +1001,7 @@ struct ReaderPage {
               .width(160)
               .fontSize(14)
               .fontColor(Color.White)
-              .backgroundColor(this.theme.dark ? '#3B6FD9' : '#2563EB')
+              .backgroundColor(this.theme.dark ? Colors.bluePressed : Colors.blue)
               .onClick(() => this.openBook())
           } else {
             SymbolGlyph($r('sys.symbol.exclamationmark_circle'))
@@ -768,7 +1013,16 @@ struct ReaderPage {
               .fontColor(this.theme.sub)
               .textAlign(TextAlign.Center)
               .width('82%')
-            Button('返回书架')
+            if (this.articleId && this.articleLink) {
+              Button('在浏览器打开原文')
+                .height(40)
+                .width(200)
+                .fontSize(14)
+                .fontColor(Color.White)
+                .backgroundColor(this.theme.dark ? Colors.bluePressed : Colors.blue)
+                .onClick((): void => this.openOriginal())
+            }
+            Button('返回')
               .height(40)
               .width(160)
               .fontSize(14)
@@ -783,8 +1037,8 @@ struct ReaderPage {
         .backgroundColor(this.theme.paper)
       }
 
-      // 常驻页脚：章节 · 进度（时间已经在系统状态栏，不重复）
-      if (this.status === 'ready') {
+      // 常驻页脚：仅 PDF 或上下滚动模式浮在外层；翻页模式已直接印在书页内随翻页一起翻转
+      if (this.status === 'ready' && (this.isPdf() || this.store.settings.pageMode === 'scroll')) {
         Column() {
           Row() {
             Text(this.footerLeft())
@@ -798,7 +1052,6 @@ struct ReaderPage {
           .alignItems(VerticalAlign.Center)
         }
         .width('100%')
-        .padding({ bottom: this.store.navBarVp })
         .backgroundColor(this.theme.paper)
         .position({ x: 0, y: this.bottomY() })
         .translate({ y: '-100%' })
@@ -830,7 +1083,7 @@ struct ReaderPage {
         Column()
           .width('100%')
           .height('100%')
-          .backgroundColor('#66000000')
+          .backgroundColor(Colors.scrim40)
           .zIndex(20)
           .onClick((): void => this.closeSheet())
         Column() {
@@ -849,8 +1102,8 @@ struct ReaderPage {
       if (this.toast) {
         Text(this.toast)
           .fontSize(13)
-          .fontColor(this.theme.dark ? '#0D0F14' : '#FFFFFF')
-          .backgroundColor(this.theme.dark ? '#C8CDD6' : '#1A1D24')
+          .fontColor(this.theme.dark ? Colors.nightPaper : Colors.white)
+          .backgroundColor(this.theme.dark ? Colors.slate200 : Colors.inkDeep)
           .padding({ left: 16, right: 16, top: 9, bottom: 9 })
           .borderRadius(10)
           .position({ x: this.store.windowWidthVp / 2, y: this.bottomY() - 150 })

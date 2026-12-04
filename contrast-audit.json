@@ -1,0 +1,298 @@
+{
+  "alpha_format": "argb",
+  "canvas": {
+    "light": "#FFFFFF",
+    "dark": "#000000"
+  },
+  "defaults": {
+    "body": 4.5,
+    "large": 3.0,
+    "title": 3.0,
+    "icon": 3.0,
+    "ui": 3.0,
+    "control": 4.5,
+    "disabled": 0.0
+  },
+  "pairs": [
+    {
+      "name": "正文 / 主背景",
+      "fg": "text_primary",
+      "bg": "bg_primary",
+      "role": "body",
+      "theme": "light"
+    },
+    {
+      "name": "正文 / 卡片",
+      "fg": "text_primary",
+      "bg": "bg_secondary",
+      "role": "body",
+      "theme": "light"
+    },
+    {
+      "name": "次要正文 / 卡片",
+      "fg": "text_secondary",
+      "bg": "bg_secondary",
+      "role": "body",
+      "theme": "light"
+    },
+    {
+      "name": "辅助文字 / 主背景",
+      "fg": "text_muted",
+      "bg": "bg_primary",
+      "role": "body",
+      "theme": "light"
+    },
+    {
+      "name": "辅助文字 / 卡片",
+      "fg": "text_muted",
+      "bg": "bg_secondary",
+      "role": "body",
+      "theme": "light"
+    },
+    {
+      "name": "强调文字 / 主背景",
+      "fg": "accent_blue",
+      "bg": "bg_primary",
+      "role": "body",
+      "theme": "light"
+    },
+    {
+      "name": "按钮文字 / 强调底",
+      "fg": "#FFFFFF",
+      "bg": "accent_blue",
+      "role": "body",
+      "theme": "light"
+    },
+    {
+      "name": "危险文字 / 卡片",
+      "fg": "danger",
+      "bg": "bg_secondary",
+      "role": "body",
+      "theme": "light"
+    },
+    {
+      "name": "警告文字 / 主背景",
+      "fg": "warning",
+      "bg": "bg_primary",
+      "role": "body",
+      "theme": "light"
+    },
+    {
+      "name": "Pro 按钮 / 金色渐变",
+      "fg": "#FFFFFF",
+      "bg": [
+        "#7C4A08",
+        "#9A6A12"
+      ],
+      "role": "large",
+      "theme": "light"
+    },
+    {
+      "name": "Pro 副标题 / 蓝色渐变",
+      "fg": "#F1F5FF",
+      "bg": [
+        "#1E3A8A",
+        "#2563EB"
+      ],
+      "role": "body",
+      "theme": "light"
+    },
+    {
+      "name": "设置 Pro 皇冠图标 / 金色渐变",
+      "fg": "#FDE68A",
+      "bg": [
+        "#7C4A08",
+        "#9A6A12"
+      ],
+      "role": "icon",
+      "theme": "light"
+    },
+    {
+      "name": "设置 Pro 标题 / 深金渐变",
+      "fg": "#FFFFFF",
+      "bg": [
+        "#7C4A08",
+        "#9A6A12"
+      ],
+      "role": "body",
+      "theme": "light"
+    },
+    {
+      "name": "羊皮正文",
+      "fg": "#3B2F22",
+      "bg": "#F4ECD8",
+      "role": "body",
+      "theme": "light"
+    },
+    {
+      "name": "羊皮辅助",
+      "fg": "#6E5B45",
+      "bg": "#F4ECD8",
+      "role": "body",
+      "theme": "light"
+    },
+    {
+      "name": "羊皮链接",
+      "fg": "#1D4ED8",
+      "bg": "#F4ECD8",
+      "role": "body",
+      "theme": "light"
+    },
+    {
+      "name": "素白正文",
+      "fg": "#1A1D24",
+      "bg": "#F9FAFB",
+      "role": "body",
+      "theme": "light"
+    },
+    {
+      "name": "淡绿正文",
+      "fg": "#1E3324",
+      "bg": "#E3EFE4",
+      "role": "body",
+      "theme": "light"
+    },
+    {
+      "name": "夜间正文",
+      "fg": "#C8CDD6",
+      "bg": "#0D0F14",
+      "role": "body",
+      "theme": "dark"
+    },
+    {
+      "name": "夜间辅助",
+      "fg": "#868E9E",
+      "bg": "#0D0F14",
+      "role": "body",
+      "theme": "dark"
+    },
+    {
+      "name": "夜间强调",
+      "fg": "#7FA8F8",
+      "bg": "#0D0F14",
+      "role": "body",
+      "theme": "dark"
+    },
+    {
+      "name": "深色正文 / 主背景",
+      "fg": "text_primary",
+      "bg": "bg_primary",
+      "role": "body",
+      "theme": "dark"
+    },
+    {
+      "name": "深色次要 / 主背景",
+      "fg": "text_secondary",
+      "bg": "bg_primary",
+      "role": "body",
+      "theme": "dark"
+    },
+    {
+      "name": "深色辅助 / 主背景",
+      "fg": "text_muted",
+      "bg": "bg_primary",
+      "role": "body",
+      "theme": "dark"
+    },
+    {
+      "name": "深色强调 / 主背景",
+      "fg": "accent_blue",
+      "bg": "bg_primary",
+      "role": "control",
+      "theme": "dark"
+    },
+    {
+      "name": "Pro 按钮小字 / 金色渐变",
+      "fg": "#FFFFFF",
+      "bg": [
+        "#7C4A08",
+        "#9A6A12"
+      ],
+      "role": "body",
+      "theme": "light"
+    },
+    {
+      "name": "选中 Chip 文字 / 选中底（浅）",
+      "fg": "#FFFFFF",
+      "bg": "accent_solid",
+      "role": "body",
+      "theme": "light"
+    },
+    {
+      "name": "选中 Chip 文字 / 选中底（深）",
+      "fg": "#FFFFFF",
+      "bg": "accent_solid",
+      "role": "body",
+      "theme": "dark"
+    },
+    {
+      "name": "金色实心按钮文字（浅）",
+      "fg": "#FFFFFF",
+      "bg": "accent_gold_solid",
+      "role": "body",
+      "theme": "light"
+    },
+    {
+      "name": "金色实心按钮文字（深）",
+      "fg": "#FFFFFF",
+      "bg": "accent_gold_solid",
+      "role": "body",
+      "theme": "dark"
+    },
+    {
+      "name": "搜索占位 / 输入框（浅）",
+      "fg": "text_muted",
+      "bg": "bg_elevated",
+      "role": "body",
+      "theme": "light"
+    },
+    {
+      "name": "搜索占位 / 输入框（深）",
+      "fg": "text_muted",
+      "bg": "bg_elevated",
+      "role": "body",
+      "theme": "dark"
+    },
+    {
+      "name": "搜索输入 / 输入框（浅）",
+      "fg": "text_primary",
+      "bg": "bg_elevated",
+      "role": "body",
+      "theme": "light"
+    },
+    {
+      "name": "搜索输入 / 输入框（深）",
+      "fg": "text_primary",
+      "bg": "bg_elevated",
+      "role": "body",
+      "theme": "dark"
+    },
+    {
+      "name": "搜索框边界 / 页面（浅）",
+      "fg": "field_border",
+      "bg": "bg_primary",
+      "role": "ui",
+      "theme": "light"
+    },
+    {
+      "name": "搜索框边界 / 页面（深）",
+      "fg": "field_border",
+      "bg": "bg_primary",
+      "role": "ui",
+      "theme": "dark"
+    },
+    {
+      "name": "搜索框边界 / 填充（深）",
+      "fg": "field_border",
+      "bg": "bg_elevated",
+      "role": "ui",
+      "theme": "dark"
+    }
+  ],
+  "scan_exclude": [
+    "design/**",
+    "docs/**",
+    "audit/**",
+    "entry/src/main/ets/common/Colors.ts"
+  ]
+}

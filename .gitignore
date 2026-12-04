@@ -34,3 +34,9 @@ local.properties
 
 # 本地截图 / 演示素材，不上传
 docs/screenshots/
+
+# 繁简字表生成缓存（OpenCC 原始 TSV）
+scripts/.cache/
+
+# Contrast audit report (generated)
+audit/

@@ -1,3 +1,4 @@
+import { Colors } from '../common/Colors';
 import { image } from '@kit.ImageKit';
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
@@ -11,7 +12,6 @@ import { AppStore } from '../services/AppStore';
 import { BookFiles, BookImporter } from '../services/BookImporter';
 import { FontManager, FontOption } from '../services/FontManager';
 import { EpubBook } from '../book/EpubBook';
-import { IapService } from '../services/IapService';
 import { TxtBook } from '../book/TxtBook';
 import { PdfBook } from '../book/PdfBook';
 import { htmlToBlocks } from '../book/HtmlToBlocks';
@@ -31,7 +31,7 @@ const SAMPLE_HTML = `<html><body><section><h1>第三章 · 优秀设计的克制
 <p>轻点屏幕中央可以随时收起或呼出工具栏。切换到深空夜间主题后，界面采用低眩光冷灰文字配深蓝黑底色，彻底避免关灯阅读时的纯白光晕刺眼问题。</p></section></body></html>`;
 
 const SAMPLE_TXT = `山谷来信
-作者：棱镜阅读自检
+作者：棱镜阅读器自检
 
 第一章 山谷来信
 山谷里的风从北面吹来。
@@ -117,29 +117,6 @@ struct DiagnosticsPage {
     }
   }
 
-  /** 联调用：把随包的 PDF / TXT 样本导入书架，验证三种格式的真实链路。 */
-  private async importSample(name: string): Promise<void> {
-    const ctx = this.ctx();
-    try {
-      const dir = `${ctx.cacheDir}/devtest`;
-      BookFiles.ensureDir(dir);
-      const path = `${dir}/${name}`;
-      if (!fs.accessSync(path)) {
-        const raw = ctx.resourceManager.getRawFileContentSync(`devtest/${name}`);
-        const file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
-        try {
-          fs.writeSync(file.fd, raw.buffer);
-        } finally {
-          fs.closeSync(file.fd);
-        }
-      }
-      const id = await BookImporter.importAndLocate(ctx, this.store, `file://${path}`);
-      this.push('导入 ' + name, !!id, id ? '已加入书架' : '导入失败', 0);
-    } catch (e) {
-      this.push('导入 ' + name, false, errText(e), 0);
-    }
-  }
-
   private async runAll(): Promise<void> {
     if (this.running) return;
     this.running = true;
@@ -154,7 +131,7 @@ struct DiagnosticsPage {
       const typesetter = new Typesetter();
       const typo: Typography = {
         fontPx: 18 * d, lineScale: 1.7, paraGapPx: 8 * d, indent: true, justify: true,
-        fontFamily: '', ink: '#1A1D24', sub: '#525B6B'
+        fontFamily: '', ink: Colors.inkDeep, sub: Colors.slate450
       };
       const width = Math.round(340 * d);
       const height = Math.round(420 * d);
@@ -176,7 +153,7 @@ struct DiagnosticsPage {
       }
       const pages: PageModel[] = paginate(laid, { pageHeight: innerH, continuous: false });
       const t1 = Date.now();
-      const pm = PageRenderer.render(layout, pages[0], innerW, innerH, Math.round(20 * d), Math.round(14 * d), '#F4ECD8', '#DFD1B4', [],
+      const pm = PageRenderer.render(layout, pages[0], innerW, innerH, Math.round(20 * d), Math.round(14 * d), Colors.parchment, Colors.parchmentLine, [],
         (_src: string): image.PixelMap | null => null);
       const t2 = Date.now();
       // 与阅读页同一套坐标：内容区 = 视口 − 页边距，命中测试传的是不含页边距的内容区坐标
@@ -283,7 +260,7 @@ struct DiagnosticsPage {
   }
 
   private async exportReport(): Promise<void> {
-    const lines: string[] = [`棱镜阅读 诊断报告 ${new Date().toISOString()}`];
+    const lines: string[] = [`棱镜阅读器 诊断报告 ${new Date().toISOString()}`];
     for (let i = 0; i < this.items.length; i++) {
       const it = this.items[i];
       lines.push(`[${it.ok ? '通过' : '失败'}] ${it.name} (${it.ms}ms) ${it.detail}`);
@@ -365,7 +342,7 @@ struct DiagnosticsPage {
                 .fontSize(14)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(Color.White)
-                .backgroundColor($r('app.color.accent_blue'))
+                .backgroundColor($r('app.color.accent_solid'))
                 .borderRadius(10)
                 .enabled(!this.running)
                 .onClick(() => {
@@ -419,59 +396,6 @@ struct DiagnosticsPage {
               .alignItems(HorizontalAlign.Start)
             }
             Column({ space: 8 }) {
-              if (!IapService.isSupported()) {
-                Row() {
-                  Column({ space: 2 }) {
-                    Text('Pro 权益预览')
-                      .fontSize(13)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor($r('app.color.text_primary'))
-                    Text('模拟器不支持内购；仅本次运行生效，不写库')
-                      .fontSize(11)
-                      .fontColor($r('app.color.text_muted'))
-                  }
-                  .layoutWeight(1)
-                  .alignItems(HorizontalAlign.Start)
-                  Button(this.store.isPro ? '退出' : '预览')
-                    .height(34)
-                    .fontSize(13)
-                    .fontColor(this.store.isPro ? $r('app.color.danger') : $r('app.color.accent_blue'))
-                    .backgroundColor($r('app.color.bg_primary'))
-                    .borderRadius(8)
-                    .onClick((): void => {
-                      this.store.settings.proTier = this.store.isPro ? 'free' : 'pro';
-                    })
-                }
-                .width('100%')
-                .padding(12)
-                .borderRadius(10)
-                .backgroundColor($r('app.color.bg_secondary'))
-                .border({ width: 0.8, color: $r('app.color.border_subtle') })
-              }
-              Row({ space: 8 }) {
-                Button('示例 PDF').height(34).fontSize(12)
-                  .fontColor($r('app.color.accent_blue'))
-                  .backgroundColor($r('app.color.bg_primary'))
-                  .borderRadius(8)
-                  .onClick((): void => {
-                    this.importSample('sample.pdf');
-                  })
-                Button('示例 TXT').height(34).fontSize(12)
-                  .fontColor($r('app.color.accent_blue'))
-                  .backgroundColor($r('app.color.bg_primary'))
-                  .borderRadius(8)
-                  .onClick((): void => {
-                    this.importSample('sample_utf8.txt');
-                  })
-                Button('示例 TXT（GBK）').height(34).fontSize(12)
-                  .fontColor($r('app.color.accent_blue'))
-                  .backgroundColor($r('app.color.bg_primary'))
-                  .borderRadius(8)
-                  .onClick((): void => {
-                    this.importSample('sample_gbk.txt');
-                  })
-              }
-              .width('100%')
               if (this.items.length === 0 && !this.running) {
                 Text('还没有跑过自检')
                   .fontSize(13)

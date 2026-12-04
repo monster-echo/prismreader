@@ -90,7 +90,7 @@ export function parseBackup(json: string): ParseResult {
   }
   const o = raw as Record<string, unknown>;
   if (o['app'] !== BACKUP_APP) {
-    return { ok: false, error: '这不是棱镜阅读的备份文件', bundle: null };
+    return { ok: false, error: '这不是棱镜阅读器的备份文件', bundle: null };
   }
   const schema = asNumber(o['schema'], 0);
   if (schema > BACKUP_SCHEMA) {
@@ -115,6 +115,7 @@ export function parseBackup(json: string): ParseResult {
       fileSize: asNumber(b['fileSize'], 0),
       coverPath: '',
       description: asString(b['description']),
+      subjects: asStringArray(b['subjects']),
       groupIds: asStringArray(b['groupIds']),
       progress: asNumber(b['progress'], 0),
       locator: {

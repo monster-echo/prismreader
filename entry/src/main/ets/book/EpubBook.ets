@@ -27,7 +27,7 @@ const TAG = 'PrismEpub';
  * 章节序号 = spine 下标，这样目录 / 阅读位置 / 备份里的 chapter 都稳定。
  */
 export class EpubBook implements TextBookSource, ImageSizer {
-  info: BookInfo = { title: '', author: '', description: '' };
+  info: BookInfo = { title: '', author: '', description: '', subjects: [] };
   sections: SectionRef[] = [];
   toc: TocEntry[] = [];
   weights: number[] = [];
@@ -74,7 +74,8 @@ export class EpubBook implements TextBookSource, ImageSizer {
     this.info = {
       title: pkg.metadata.title,
       author: pkg.metadata.author,
-      description: pkg.metadata.description
+      description: pkg.metadata.description,
+      subjects: pkg.metadata.subjects
     };
     this.spine = pkg.spine;
     this.coverPath = pkg.cover ? `${this.rootDir}/${pkg.cover}` : '';

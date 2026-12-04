@@ -338,7 +338,7 @@ export function parseXml(src: string): XmlNode | null {
     } else if (t.type === 'start') {
       const node = makeNode(t.name, t.attrs);
       top.children.push(node);
-      if (!t.selfClosing && !VOID_ELEMENTS[t.name]) {
+      if (!t.selfClosing) {
         stack.push(node);
       }
     } else if (t.type === 'end') {
@@ -363,7 +363,7 @@ export function parseXml(src: string): XmlNode | null {
  * 解析正文 XHTML / HTML（容错）。返回 body 节点；没有 body 时返回 #root。
  * 文本只在「行内上下文」里保留，script/style 的原始文本放进 raw。
  */
-export function parseHtml(src: string): XmlNode {
+export function parseHtml(src: string, full: boolean = false): XmlNode {
   const tokens = tokenize(src);
   const root = makeNode('#root', []);
   const stack: XmlNode[] = [root];
@@ -443,6 +443,7 @@ export function parseHtml(src: string): XmlNode {
     }
   }
   flushText();
+  if (full) return root;
   const body = findNode(root, 'body');
   return body ? body : root;
 }

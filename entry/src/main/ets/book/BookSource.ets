@@ -8,6 +8,8 @@ export interface BookInfo {
   title: string;
   author: string;
   description: string;
+  /** 内容分类（EPUB dc:subject 等）；TXT 为空 */
+  subjects: string[];
 }
 
 export interface SectionRef {
@@ -26,4 +28,6 @@ export interface TextBookSource {
   loadSection(index: number): Promise<SectionContent>;
   /** 章内锚点：元素 id → 扁平偏移 */
   anchorsOf(index: number): Map<string, number>;
+  /** 图片 src → 可解码的绝对路径；没有图片的来源可以不实现 */
+  imagePath?(src: string): string;
 }

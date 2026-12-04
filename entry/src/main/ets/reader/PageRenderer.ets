@@ -47,7 +47,9 @@ export class PageRenderer {
   /** 页内容区里一页的位图。resolveImage 取不到图时画占位块。 */
   static render(layout: ChapterLayout, page: PageModel, width: number, height: number, marginLeft: number,
     marginTop: number, paper: string, lineColor: string, marks: MarkSpec[],
-    resolveImage: (src: string) => image.PixelMap | null): image.PixelMap {
+    resolveImage: (src: string) => image.PixelMap | null,
+    footerText: string = '', footerH: number = 0, footerColor: string = '',
+    footerFontPx: number = 0, footerRightAlign: boolean = false): image.PixelMap {
     const w = Math.max(1, Math.round(width));
     const h = Math.max(1, Math.round(height));
     const opts: image.InitializationOptions = {
@@ -142,6 +144,28 @@ export class PageRenderer {
         canvas.detachPen();
       }
     }
+    // 3) 页脚直接印在书页底部，随翻页一起弯曲翻转
+    if (footerH > 0 && footerText.length > 0 && footerFontPx > 0) {
+      const pStyle: text.ParagraphStyle = {
+        textStyle: {
+          color: colorOf(footerColor || lineColor, 255),
+          fontSize: footerFontPx
+        },
+        align: footerRightAlign ? text.TextAlign.RIGHT : text.TextAlign.LEFT,
+        maxLines: 1
+      };
+      const fc = new text.FontCollection();
+      const builder = new text.ParagraphBuilder(pStyle, fc);
+      builder.addText(footerText);
+      const para = builder.build();
+      const padH = Math.max(marginLeft, Math.round(footerFontPx * 1.3));
+      const availW = Math.max(40, w - 2 * padH);
+      para.layoutSync(availW);
+      const fh = para.getHeight();
+      const fy = h - footerH + Math.max(0, (footerH - fh) / 2);
+      para.paint(canvas, padH, fy);
+    }
+
     canvas.restore();
     return pm;
   }

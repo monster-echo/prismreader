@@ -12,6 +12,7 @@ import {
   ShelfGroup,
   newLocator
 } from '../book/Model';
+import { FeedItemRecord, FeedRecord } from '../feeds/FeedModel';
 
 const TAG = 'PrismDb';
 
@@ -51,6 +52,7 @@ export class ReaderDatabase {
         file_size INTEGER NOT NULL DEFAULT 0,
         cover_path TEXT NOT NULL DEFAULT '',
         description TEXT NOT NULL DEFAULT '',
+        subjects TEXT NOT NULL DEFAULT '[]',
         group_ids TEXT NOT NULL DEFAULT '[]',
         progress REAL NOT NULL DEFAULT 0,
         locator TEXT NOT NULL DEFAULT '{}',
@@ -63,6 +65,27 @@ export class ReaderDatabase {
         missing INTEGER NOT NULL DEFAULT 0
       )
     `);
+    // 老库补列：subjects 是 v1.1 新增的内容分类。先查 PRAGMA，再决定是否 ALTER。
+    try {
+      const cols = await db.querySql(`PRAGMA table_info('book')`);
+      let hasSubjects = false;
+      try {
+        if (cols.goToFirstRow()) {
+          do {
+            const nameIdx = cols.getColumnIndex('name');
+            if (nameIdx >= 0 && cols.getString(nameIdx) === 'subjects') hasSubjects = true;
+          } while (cols.goToNextRow());
+        }
+      } finally {
+        cols.close();
+      }
+      if (!hasSubjects) {
+        await db.executeSql(`ALTER TABLE book ADD COLUMN subjects TEXT DEFAULT '[]'`);
+        hilog.info(0x0001, TAG, 'migrated book.subjects');
+      }
+    } catch (e) {
+      hilog.warn(0x0001, TAG, 'migrate subjects failed: %{public}s', errText(e));
+    }
     await db.executeSql(`
       CREATE TABLE IF NOT EXISTS annotation (
         id TEXT PRIMARY KEY,
@@ -82,6 +105,37 @@ export class ReaderDatabase {
         id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL)`);
     await db.executeSql(`CREATE TABLE IF NOT EXISTS read_stat (day TEXT PRIMARY KEY, ms INTEGER NOT NULL DEFAULT 0)`);
     await db.executeSql(`CREATE TABLE IF NOT EXISTS setting (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
+    await db.executeSql(`CREATE TABLE IF NOT EXISTS feed (
+        id TEXT PRIMARY KEY,
+        url TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT '',
+        site_url TEXT NOT NULL DEFAULT '',
+        description TEXT NOT NULL DEFAULT '',
+        error TEXT NOT NULL DEFAULT '',
+        last_fetched_at INTEGER NOT NULL DEFAULT 0,
+        etag TEXT NOT NULL DEFAULT '',
+        last_modified TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        sort_order INTEGER NOT NULL DEFAULT 0
+      )`);
+    await db.executeSql(`CREATE TABLE IF NOT EXISTS feed_item (
+        id TEXT PRIMARY KEY,
+        feed_id TEXT NOT NULL,
+        guid TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL DEFAULT '',
+        author TEXT NOT NULL DEFAULT '',
+        link TEXT NOT NULL DEFAULT '',
+        published_at INTEGER NOT NULL DEFAULT 0,
+        summary TEXT NOT NULL DEFAULT '',
+        image_url TEXT NOT NULL DEFAULT '',
+        content_path TEXT NOT NULL DEFAULT '',
+        is_read INTEGER NOT NULL DEFAULT 0,
+        is_starred INTEGER NOT NULL DEFAULT 0,
+        fetched_at INTEGER NOT NULL,
+        position INTEGER NOT NULL DEFAULT 0,
+        progress REAL NOT NULL DEFAULT 0
+      )`);
+    await db.executeSql(`CREATE INDEX IF NOT EXISTS idx_feed_item_feed ON feed_item(feed_id, published_at)`);
   }
 
   private static parseLocator(raw: string): ReadingLocator {
@@ -112,6 +166,7 @@ export class ReaderDatabase {
 
   private static rowToBook(rs: relationalStore.ResultSet): BookRecord {
     const col = (name: string): number => rs.getColumnIndex(name);
+    const subjectIdx = rs.getColumnIndex('subjects');
     const book: BookRecord = {
       id: rs.getString(col('id')),
       title: rs.getString(col('title')),
@@ -123,6 +178,7 @@ export class ReaderDatabase {
       fileSize: rs.getLong(col('file_size')),
       coverPath: rs.getString(col('cover_path')),
       description: rs.getString(col('description')),
+      subjects: subjectIdx >= 0 ? ReaderDatabase.parseStrings(rs.getString(subjectIdx)) : [],
       groupIds: ReaderDatabase.parseStrings(rs.getString(col('group_ids'))),
       progress: rs.getDouble(col('progress')),
       locator: ReaderDatabase.parseLocator(rs.getString(col('locator'))),
@@ -166,6 +222,7 @@ export class ReaderDatabase {
       'file_size': book.fileSize,
       'cover_path': book.coverPath,
       'description': book.description,
+      'subjects': JSON.stringify(book.subjects),
       'group_ids': JSON.stringify(book.groupIds),
       'progress': book.progress,
       'locator': JSON.stringify(book.locator),
@@ -337,6 +394,194 @@ export class ReaderDatabase {
     } catch (e) {
       hilog.warn(0x0001, TAG, 'addReadTime failed: %{public}s', errText(e));
     }
+  }
+
+
+  // ------------------------------------------------------------------ 订阅
+
+  private static rowToFeed(rs: relationalStore.ResultSet): FeedRecord {
+    const col = (name: string): number => rs.getColumnIndex(name);
+    return {
+      id: rs.getString(col('id')),
+      url: rs.getString(col('url')),
+      title: rs.getString(col('title')),
+      siteUrl: rs.getString(col('site_url')),
+      description: rs.getString(col('description')),
+      error: rs.getString(col('error')),
+      lastFetchedAt: rs.getLong(col('last_fetched_at')),
+      etag: rs.getString(col('etag')),
+      lastModified: rs.getString(col('last_modified')),
+      createdAt: rs.getLong(col('created_at')),
+      sortOrder: rs.getLong(col('sort_order'))
+    };
+  }
+
+  private static rowToFeedItem(rs: relationalStore.ResultSet): FeedItemRecord {
+    const col = (name: string): number => rs.getColumnIndex(name);
+    return {
+      id: rs.getString(col('id')),
+      feedId: rs.getString(col('feed_id')),
+      guid: rs.getString(col('guid')),
+      title: rs.getString(col('title')),
+      author: rs.getString(col('author')),
+      link: rs.getString(col('link')),
+      publishedAt: rs.getLong(col('published_at')),
+      summary: rs.getString(col('summary')),
+      imageUrl: rs.getString(col('image_url')),
+      contentPath: rs.getString(col('content_path')),
+      read: rs.getLong(col('is_read')) === 1,
+      starred: rs.getLong(col('is_starred')) === 1,
+      fetchedAt: rs.getLong(col('fetched_at')),
+      position: rs.getLong(col('position')),
+      progress: rs.getDouble(col('progress'))
+    };
+  }
+
+  private static bucketOfFeed(f: FeedRecord): relationalStore.ValuesBucket {
+    return {
+      'id': f.id,
+      'url': f.url,
+      'title': f.title,
+      'site_url': f.siteUrl,
+      'description': f.description,
+      'error': f.error,
+      'last_fetched_at': f.lastFetchedAt,
+      'etag': f.etag,
+      'last_modified': f.lastModified,
+      'created_at': f.createdAt,
+      'sort_order': f.sortOrder
+    };
+  }
+
+  private static bucketOfFeedItem(i: FeedItemRecord): relationalStore.ValuesBucket {
+    return {
+      'id': i.id,
+      'feed_id': i.feedId,
+      'guid': i.guid,
+      'title': i.title,
+      'author': i.author,
+      'link': i.link,
+      'published_at': i.publishedAt,
+      'summary': i.summary,
+      'image_url': i.imageUrl,
+      'content_path': i.contentPath,
+      'is_read': i.read ? 1 : 0,
+      'is_starred': i.starred ? 1 : 0,
+      'fetched_at': i.fetchedAt,
+      'position': i.position,
+      'progress': i.progress
+    };
+  }
+
+  async listFeeds(): Promise<FeedRecord[]> {
+    const db = this.rdb;
+    const out: FeedRecord[] = [];
+    if (!db) return out;
+    const p = new relationalStore.RdbPredicates('feed');
+    p.orderByAsc('sort_order');
+    p.orderByAsc('created_at');
+    const rs = await db.query(p);
+    try {
+      if (rs.goToFirstRow()) {
+        do {
+          out.push(ReaderDatabase.rowToFeed(rs));
+        } while (rs.goToNextRow());
+      }
+    } finally {
+      rs.close();
+    }
+    return out;
+  }
+
+  async listFeedItems(): Promise<FeedItemRecord[]> {
+    const db = this.rdb;
+    const out: FeedItemRecord[] = [];
+    if (!db) return out;
+    const p = new relationalStore.RdbPredicates('feed_item');
+    p.orderByDesc('published_at');
+    const rs = await db.query(p);
+    try {
+      if (rs.goToFirstRow()) {
+        do {
+          out.push(ReaderDatabase.rowToFeedItem(rs));
+        } while (rs.goToNextRow());
+      }
+    } finally {
+      rs.close();
+    }
+    return out;
+  }
+
+  async upsertFeed(f: FeedRecord): Promise<void> {
+    const db = this.rdb;
+    if (!db) return;
+    await db.insert('feed', ReaderDatabase.bucketOfFeed(f), relationalStore.ConflictResolution.ON_CONFLICT_REPLACE);
+  }
+
+  async deleteFeed(id: string): Promise<void> {
+    const db = this.rdb;
+    if (!db) return;
+    const p1 = new relationalStore.RdbPredicates('feed');
+    p1.equalTo('id', id);
+    await db.delete(p1);
+    const p2 = new relationalStore.RdbPredicates('feed_item');
+    p2.equalTo('feed_id', id);
+    await db.delete(p2);
+  }
+
+  async upsertFeedItems(items: FeedItemRecord[]): Promise<void> {
+    const db = this.rdb;
+    if (!db || items.length === 0) return;
+    for (let i = 0; i < items.length; i++) {
+      await db.insert('feed_item', ReaderDatabase.bucketOfFeedItem(items[i]),
+        relationalStore.ConflictResolution.ON_CONFLICT_REPLACE);
+    }
+  }
+
+  async updateFeedItemFlags(id: string, read: boolean, starred: boolean): Promise<void> {
+    const db = this.rdb;
+    if (!db) return;
+    await db.executeSql(`UPDATE feed_item SET is_read = ?, is_starred = ? WHERE id = ?`,
+      [read ? 1 : 0, starred ? 1 : 0, id]);
+  }
+
+  async updateFeedItemContent(id: string, path: string, title: string, author: string,
+    publishedAt: number): Promise<void> {
+    const db = this.rdb;
+    if (!db) return;
+    await db.executeSql(`UPDATE feed_item SET content_path = ?, title = ?, author = ?, published_at = ? WHERE id = ?`,
+      [path, title, author, publishedAt, id]);
+  }
+
+  async updateFeedItemProgress(id: string, position: number, progress: number): Promise<void> {
+    const db = this.rdb;
+    if (!db) return;
+    await db.executeSql(`UPDATE feed_item SET position = ?, progress = ?, is_read = 1 WHERE id = ?`,
+      [position, progress, id]);
+  }
+
+  async deleteFeedItem(id: string): Promise<void> {
+    const db = this.rdb;
+    if (!db) return;
+    const p = new relationalStore.RdbPredicates('feed_item');
+    p.equalTo('id', id);
+    await db.delete(p);
+  }
+
+  async pruneFeedItems(feedId: string, keep: number): Promise<void> {
+    const db = this.rdb;
+    if (!db || keep <= 0) return;
+    await db.executeSql(
+      `DELETE FROM feed_item WHERE feed_id = ? AND id NOT IN (
+         SELECT id FROM feed_item WHERE feed_id = ? ORDER BY published_at DESC LIMIT ?)`,
+      [feedId, feedId, keep]);
+  }
+
+  async clearFeeds(): Promise<void> {
+    const db = this.rdb;
+    if (!db) return;
+    await db.executeSql('DELETE FROM feed_item');
+    await db.executeSql('DELETE FROM feed');
   }
 
   async getSetting(key: string): Promise<string> {

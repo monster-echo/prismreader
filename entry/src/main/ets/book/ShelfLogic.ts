@@ -1,5 +1,6 @@
 /** 书架的排序 / 筛选 / 搜索。纯 TypeScript，可在宿主机单测。 */
 import { BookRecord, ShelfFilter, ShelfSort } from './Model';
+import { UNCATEGORIZED } from './Subjects';
 
 export function sortBooks(books: BookRecord[], sort: ShelfSort): BookRecord[] {
   const out = books.slice();
@@ -20,13 +21,27 @@ export function sortBooks(books: BookRecord[], sort: ShelfSort): BookRecord[] {
 }
 
 export const GROUP_FILTER_PREFIX = 'g:';
+export const SUBJECT_FILTER_PREFIX = 'subject:';
+export const UNCATEGORIZED_FILTER = 'uncategorized';
 
-/** filter：'all' | 'reading' | 'finished' | 'epub' | 'txt' | 'pdf' | 'g:<groupId>' */
+export interface SubjectCount {
+  name: string;
+  count: number;
+}
+
+/** filter：'all' | 'reading' | 'finished' | 'epub' | 'txt' | 'pdf' | 'subject:<name>' | 'uncategorized' | 'g:<groupId>' */
 export function filterBooks(books: BookRecord[], filter: string): BookRecord[] {
   if (!filter || filter === 'all') return books.slice();
   if (filter.indexOf(GROUP_FILTER_PREFIX) === 0) {
     const gid = filter.substring(GROUP_FILTER_PREFIX.length);
     return books.filter((b: BookRecord): boolean => b.groupIds.indexOf(gid) >= 0);
+  }
+  if (filter.indexOf(SUBJECT_FILTER_PREFIX) === 0) {
+    const name = filter.substring(SUBJECT_FILTER_PREFIX.length);
+    return books.filter((b: BookRecord): boolean => b.subjects.indexOf(name) >= 0);
+  }
+  if (filter === UNCATEGORIZED_FILTER) {
+    return books.filter((b: BookRecord): boolean => b.subjects.length === 0);
   }
   const f = filter as ShelfFilter;
   return books.filter((b: BookRecord): boolean => {
@@ -41,12 +56,45 @@ export function searchBooks(books: BookRecord[], query: string): BookRecord[] {
   if (!q) return books;
   const terms = q.split(/\s+/).filter((s: string): boolean => s.length > 0);
   return books.filter((b: BookRecord): boolean => {
-    const hay = `${b.title}\n${b.author}`.toLowerCase();
+    const hay = `${b.title}\n${b.author}\n${b.subjects.join(' ')}`.toLowerCase();
     for (let i = 0; i < terms.length; i++) {
       if (hay.indexOf(terms[i]) < 0) return false;
     }
     return true;
   });
+}
+
+/** 内容分类及数量：按书数倒序，同名合并。 */
+export function subjectCounts(books: BookRecord[]): SubjectCount[] {
+  const map: Map<string, number> = new Map();
+  for (let i = 0; i < books.length; i++) {
+    const list = books[i].subjects;
+    for (let k = 0; k < list.length; k++) {
+      map.set(list[k], (map.get(list[k]) || 0) + 1);
+    }
+  }
+  const out: SubjectCount[] = [];
+  map.forEach((count: number, name: string): void => {
+    out.push({ name: name, count: count });
+  });
+  out.sort((a: SubjectCount, b: SubjectCount): number => {
+    if (a.count !== b.count) return b.count - a.count;
+    return a.name.localeCompare(b.name, 'zh-CN');
+  });
+  return out;
+}
+
+export function uncategorizedCount(books: BookRecord[]): number {
+  let n = 0;
+  for (let i = 0; i < books.length; i++) {
+    if (books[i].subjects.length === 0) n++;
+  }
+  return n;
+}
+
+/** 一本书的主分类，没有则「未分类」。 */
+export function primarySubjectOf(book: BookRecord): string {
+  return book.subjects.length > 0 ? book.subjects[0] : UNCATEGORIZED;
 }
 
 /** 「继续阅读」卡片：最近读过、还没读完的那本。 */
