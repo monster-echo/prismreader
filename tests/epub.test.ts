@@ -1,6 +1,6 @@
 import { suite, ok, eq } from './harness';
 import { readZip } from './zip';
-import { EpubPackage, parseContainerXml, parseOpf, relativizePackage, parseNavToc, parseNcxToc, matchTocToSpine, flattenToc, isReadableSpineItem } from '../entry/src/main/ets/book/EpubParser';
+import { EpubPackage, parseContainerXml, parseOpf, relativizePackage, parseNavToc, parseNcxToc, matchTocToSpine, flattenToc, isReadableSpineItem, parseLinkHref } from '../entry/src/main/ets/book/EpubParser';
 import { htmlToBlocks, resolveAnchors } from '../entry/src/main/ets/book/HtmlToBlocks';
 import { flattenBlocks } from '../entry/src/main/ets/book/Blocks';
 
@@ -93,4 +93,11 @@ suite('NCX labels survive XML name lowercasing', () => {
   const toc = parseNcxToc(ncx, 'OEBPS');
   eq(toc.length, 1, 'one nav point');
   eq(toc[0].title, '第一卷', 'NCX label is not 未命名');
+});
+
+suite('parseLinkHref', () => {
+  eq(parseLinkHref('OEBPS/Text', '#fn1'), { path: '', fragment: 'fn1', external: false, url: '' }, 'same-chapter anchor');
+  eq(parseLinkHref('OEBPS/Text', '../Notes/notes.xhtml#n%201'), { path: 'OEBPS/Notes/notes.xhtml', fragment: 'n 1', external: false, url: '' }, 'relative path + decoded fragment');
+  eq(parseLinkHref('OEBPS', 'ch2.xhtml'), { path: 'OEBPS/ch2.xhtml', fragment: '', external: false, url: '' }, 'chapter without fragment');
+  eq(parseLinkHref('OEBPS', 'https://example.com/a'), { path: '', fragment: '', external: true, url: 'https://example.com/a' }, 'external https');
 });

@@ -3,14 +3,14 @@
  * ArkTS 侧（Types.ets）从这里导入类型，带装饰器的设置类仍在 Types.ets。
  */
 
-export type BookFormat = 'epub' | 'txt' | 'pdf';
+export type BookFormat = 'epub' | 'txt' | 'pdf' | 'md' | 'cbz' | 'mobi';
 export type ProTier = 'free' | 'pro';
 export type AnnotationType = 'bookmark' | 'highlight' | 'note';
 export type AnnotationColor = 'yellow' | 'green' | 'blue' | 'pink';
 export type PageMode = 'cover' | 'slide' | 'curl' | 'scroll';
 export type TextAlignMode = 'justify' | 'left';
 export type ShelfSort = 'recent' | 'added' | 'title';
-export type ShelfFilter = 'all' | 'reading' | 'finished' | 'epub' | 'txt' | 'pdf';
+export type ShelfFilter = 'all' | 'reading' | 'finished' | 'epub' | 'txt' | 'pdf' | 'md' | 'cbz' | 'mobi';
 export type PdfDirection = 'vertical' | 'horizontal';
 export type ThemeMode = 'light' | 'dark' | 'system';
 
@@ -167,4 +167,27 @@ export function dayKey(ts: number): string {
 
 export function formatBookSize(bytes: number): string {
   return bytes > 0 ? formatBytes(bytes) : '';
+}
+
+/**
+ * 估算本书预计剩余阅读时间（分钟）。
+ * 优先按本人历史阅读速度（totalReadMs / progress）估算；进度/时长不足时按剩余内容量兜底。
+ */
+export function estimateRemainMinutes(progress: number, totalReadMs: number, remainFallbackMin: number): number {
+  const p = Math.min(1, Math.max(0, progress));
+  if (p >= 0.995) return 0;
+  if (totalReadMs >= 60000 && p >= 0.02) {
+    const totalEstMs = totalReadMs / p;
+    const remainMs = Math.max(0, totalEstMs * (1 - p));
+    return Math.max(1, Math.round(remainMs / 60000));
+  }
+  return Math.max(0, Math.round(remainFallbackMin));
+}
+
+export function formatRemainEta(minutes: number): string {
+  if (minutes <= 0) return '';
+  if (minutes < 60) return `预计还需 ${minutes} 分钟`;
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  return m > 0 ? `预计还需 ${h} 小时 ${m} 分钟` : `预计还需 ${h} 小时`;
 }

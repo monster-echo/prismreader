@@ -111,6 +111,9 @@ export function continueCandidate(books: BookRecord[]): BookRecord | null {
 export function formatLabel(format: string): string {
   if (format === 'epub') return 'EPUB';
   if (format === 'pdf') return 'PDF';
+  if (format === 'md') return 'MD';
+  if (format === 'cbz') return 'CBZ';
+  if (format === 'mobi') return 'MOBI';
   return 'TXT';
 }
 

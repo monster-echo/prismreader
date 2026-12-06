@@ -1,7 +1,10 @@
 import { Colors } from '../common/Colors';
 import { common } from '@kit.AbilityKit';
+import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { AnnotationRecord, BookRecord, dayKey, formatDate, formatDuration } from '../book/Model';
+import { VocabEntry, exportVocabMarkdown } from '../book/DictionaryCore';
 import { AppStore } from '../services/AppStore';
+import { DictionaryService } from '../services/DictionaryService';
 import { ThemeManager } from '../common/ThemeManager';
 import { NotesExportService } from '../services/NotesExportService';
 import { EmptyHint, ProTag } from '../components/AppWidgets';
@@ -24,6 +27,7 @@ export struct NotesPage {
   @Param onToast: (msg: string) => void = (msg: string): void => {};
 
   @Local store: AppStore = AppStore.getInstance();
+  @Local dictSvc: DictionaryService = DictionaryService.getInstance();
   @Local tab: string = 'notes';
   @Local query: string = '';
   @Local searchOpen: boolean = false;
@@ -32,6 +36,49 @@ export struct NotesPage {
   @Local previewBook: BookRecord | null = null;
   @Local previewText: string = '';
   @Local busy: boolean = false;
+
+  aboutToAppear(): void {
+    this.dictSvc.ensureLoaded(this.ctx(), this.store.database).catch((): void => {});
+  }
+
+  private vocabFiltered(): VocabEntry[] {
+    const q = this.query.trim().toLowerCase();
+    const list = this.dictSvc.vocabList;
+    if (!q) return list;
+    return list.filter((v: VocabEntry): boolean =>
+      v.word.toLowerCase().indexOf(q) >= 0 ||
+      v.meaning.toLowerCase().indexOf(q) >= 0 ||
+      v.bookTitle.toLowerCase().indexOf(q) >= 0
+    );
+  }
+
+  private async exportVocab(): Promise<void> {
+    const ctx = this.ctx();
+    if (!ctx) return;
+    const list = this.vocabFiltered();
+    if (list.length === 0) {
+      this.onToast('暂无可导出的生词');
+      return;
+    }
+    const md = exportVocabMarkdown(list);
+    try {
+      const saver = new picker.DocumentViewPicker(ctx);
+      const options = new picker.DocumentSaveOptions();
+      options.newFileNames = ['PrismReader_生词本.md'];
+      options.fileSuffixChoices = ['.md'];
+      const uris = await saver.save(options);
+      if (!uris || uris.length === 0) return;
+      const file = await fs.open(uris[0], fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      try {
+        await fs.write(file.fd, md);
+      } finally {
+        fs.closeSync(file.fd);
+      }
+      this.onToast(`已导出 ${list.length} 个生词`);
+    } catch (_e) {
+      this.onToast('导出取消或失败');
+    }
+  }
 
   private ctx(): common.UIAbilityContext | null {
     return this.store.getContext();
@@ -245,7 +292,7 @@ export struct NotesPage {
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.text_primary'))
         Blank()
-        Text(`${this.totalMarks()} 条`)
+        Text(this.tab === 'vocab' ? `${this.dictSvc.vocabList.length} 词` : `${this.totalMarks()} 条`)
           .fontSize(12)
           .fontColor($r('app.color.text_muted'))
           .fontFeature('"tnum" on')
@@ -269,6 +316,7 @@ export struct NotesPage {
   segment() {
     Row({ space: 4 }) {
       this.segmentItem('notes', '划线')
+      this.segmentItem('vocab', '生词')
       this.segmentItem('stats', '统计')
     }
     .width('100%')
@@ -335,7 +383,7 @@ export struct NotesPage {
   }
 
   @Builder
-  markRow(a: AnnotationRecord) {
+  markRow(a: AnnotationRecord, isPdf: boolean = false) {
     Row({ space: 10 }) {
       Column()
         .width(3)
@@ -361,7 +409,7 @@ export struct NotesPage {
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .width('100%')
         }
-        Text(`第 ${a.chapter + 1} 章 · ${formatDate(a.createdAt)}`)
+        Text(`${isPdf ? `第 ${a.chapter + 1} 页` : `第 ${a.chapter + 1} 章`} · ${formatDate(a.createdAt)}`)
           .fontSize(12)
           .fontColor($r('app.color.text_muted'))
       }
@@ -408,7 +456,7 @@ export struct NotesPage {
           if (i > 0) {
             Divider().strokeWidth(0.6).color($r('app.color.divider')).margin({ left: 14, right: 14 })
           }
-          this.markRow(a)
+          this.markRow(a, g.book.format === 'pdf')
         }, (a: AnnotationRecord): string => a.id)
       }
       .width('100%')
@@ -663,6 +711,102 @@ export struct NotesPage {
     .height('100%')
   }
 
+  @Builder
+  vocabBody() {
+    if (this.dictSvc.vocabList.length === 0) {
+      Column() {
+        EmptyHint({
+          icon: $r('sys.symbol.book_open_fill'), title: '还没有生词',
+          body: '在正文或 PDF 划词后点「查词」并加入生词本，会汇总在这里。',
+          actionLabel: '去书架', onAction: (): void => this.onGoShelf()
+        })
+      }
+      .width('100%')
+      .layoutWeight(1)
+      .justifyContent(FlexAlign.Center)
+    } else {
+      Column() {
+        Row() {
+          Text(`共 ${this.vocabFiltered().length} 个生词`)
+            .fontSize(12)
+            .fontColor($r('app.color.text_muted'))
+          Blank()
+          Row({ space: 4 }) {
+            SymbolGlyph($r('sys.symbol.square_and_arrow_down_1'))
+              .fontSize(15)
+              .fontColor([$r('app.color.accent_blue')])
+            Text('导出')
+              .fontSize(12)
+              .fontColor($r('app.color.accent_blue'))
+          }
+          .padding({ left: 8, right: 4, top: 4, bottom: 4 })
+          .onClick((): void => {
+            this.exportVocab().catch((): void => {});
+          })
+        }
+        .width('100%')
+        .padding({ left: 16, right: 16, top: 2, bottom: 6 })
+
+        Scroll() {
+          Column({ space: 10 }) {
+            ForEach(this.vocabFiltered(), (v: VocabEntry) => {
+              Row({ space: 10 }) {
+                Column({ space: 4 }) {
+                  Row({ space: 8 }) {
+                    Text(v.word)
+                      .fontSize(16)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor($r('app.color.text_primary'))
+                    if (v.phonetic) {
+                      Text(v.phonetic)
+                        .fontSize(12)
+                        .fontColor($r('app.color.text_muted'))
+                    }
+                  }
+                  if (v.meaning) {
+                    Text(v.meaning)
+                      .fontSize(13)
+                      .lineHeight(20)
+                      .fontColor($r('app.color.text_secondary'))
+                  }
+                  if (v.bookTitle) {
+                    Text(`《${v.bookTitle}》 · ${formatDate(v.createdAt)}`)
+                      .fontSize(11)
+                      .fontColor($r('app.color.text_muted'))
+                  }
+                }
+                .layoutWeight(1)
+                .alignItems(HorizontalAlign.Start)
+
+                Text('移除')
+                  .fontSize(12)
+                  .fontColor($r('app.color.text_muted'))
+                  .padding({ left: 8, right: 6, top: 6, bottom: 6 })
+                  .onClick((): void => {
+                    this.dictSvc.removeVocab(this.store.database, v.id).catch((): void => {});
+                  })
+              }
+              .width('100%')
+              .padding({ left: 14, right: 12, top: 12, bottom: 12 })
+              .borderRadius(12)
+              .backgroundColor($r('app.color.bg_secondary'))
+              .border({ width: 0.8, color: $r('app.color.border_subtle') })
+            }, (v: VocabEntry): string => v.id)
+            Blank().height(20)
+          }
+          .width('100%')
+          .padding({ left: 16, right: 16 })
+        }
+        .layoutWeight(1)
+        .scrollBar(BarState.Off)
+        .edgeEffect(EdgeEffect.Spring)
+        .align(Alignment.TopStart)
+      }
+      .width('100%')
+      .layoutWeight(1)
+    }
+  }
+
   build() {
     Column() {
       this.header()
@@ -677,6 +821,8 @@ export struct NotesPage {
           Blank().height(6)
         }
         this.notesList()
+      } else if (this.tab === 'vocab') {
+        this.vocabBody()
       } else {
         this.statsBody()
       }

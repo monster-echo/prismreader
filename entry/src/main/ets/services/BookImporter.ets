@@ -7,7 +7,10 @@ import { AppConstants } from '../common/Constants';
 import { BookFormat, BookRecord, newLocator } from '../book/Model';
 import { formatLabel } from '../book/ShelfLogic';
 import { cleanSubjects } from '../book/Subjects';
+import { CbzBook } from '../book/CbzBook';
 import { EpubBook } from '../book/EpubBook';
+import { MarkdownBook } from '../book/MarkdownBook';
+import { MobiBook } from '../book/MobiBook';
 import { PdfBook } from '../book/PdfBook';
 import { TxtBook, TxtIndexResult } from '../book/TxtBook';
 import { CoverStore } from './CoverStore';
@@ -50,20 +53,28 @@ export class BookFiles {
     }
   }
 
-  /** 单本导入的沙盒副本。EPUB 存成 .zip：系统 zlib 只认 .zip 后缀。 */
+  /** 单本导入的沙盒副本。EPUB / CBZ 存成 .zip：系统 zlib 只认 .zip 后缀。 */
   static localPathFor(ctx: common.Context, id: string, format: BookFormat): string {
-    const ext = format === 'epub' ? 'zip' : format;
+    const ext = (format === 'epub' || format === 'cbz') ? 'zip' : format;
     return `${BookFiles.booksDir(ctx)}/${id}.${ext}`;
   }
 
-  /** 文件夹书的缓存副本（EPUB / PDF 解析需要沙盒路径）。 */
+  /** 文件夹书的缓存副本（EPUB / PDF / CBZ / MOBI / MD 解析需要沙盒路径）。 */
   static cachePathFor(ctx: common.Context, id: string, format: BookFormat): string {
-    const ext = format === 'epub' ? 'zip' : format;
+    const ext = (format === 'epub' || format === 'cbz') ? 'zip' : format;
     return `${ctx.cacheDir}/src/${id}.${ext}`;
   }
 
   static epubWorkDir(ctx: common.Context, id: string): string {
     return `${ctx.cacheDir}/epub/${id}`;
+  }
+
+  static cbzWorkDir(ctx: common.Context, id: string): string {
+    return `${ctx.cacheDir}/cbz/${id}`;
+  }
+
+  static mobiWorkDir(ctx: common.Context, id: string): string {
+    return `${ctx.cacheDir}/mobi/${id}`;
   }
 
   static txtIndexPath(ctx: common.Context, id: string): string {
@@ -136,6 +147,9 @@ export class BookImporter {
     if (lower.endsWith('.epub')) return 'epub';
     if (lower.endsWith('.txt')) return 'txt';
     if (lower.endsWith('.pdf')) return 'pdf';
+    if (lower.endsWith('.md') || lower.endsWith('.markdown')) return 'md';
+    if (lower.endsWith('.cbz')) return 'cbz';
+    if (lower.endsWith('.mobi')) return 'mobi';
     return '';
   }
 
@@ -155,7 +169,7 @@ export class BookImporter {
 
   /** 文件名 → 书名 / 作者：「《书名》作者」「书名 - 作者」「书名 作者」都是常见命名。 */
   static titleFromFileName(fileName: string): string[] {
-    let base = fileName.replace(/\.(epub|txt|pdf)$/i, '').replace(/[._]/g, ' ')
+    let base = fileName.replace(/\.(epub|txt|pdf|md|markdown|cbz|mobi)$/i, '').replace(/[._]/g, ' ')
       .replace(/[-_](utf-?8|gbk|gb2312)$/i, '').replace(/\s+/g, ' ').trim();
     let author = '';
     const m1 = /^《(.+?)》\s*(.*)$/.exec(base);
@@ -246,7 +260,7 @@ export class BookImporter {
     const files: string[] = [];
     await BookImporter.collectBooks(dir, files, 0);
     if (files.length === 0) {
-      sink.importFinished('这个文件夹里没有 EPUB / TXT / PDF');
+      sink.importFinished('这个文件夹里没有受支持的电子书或漫画');
       return 0;
     }
     // 文件也固化授权：部分系统版本只认逐个文件的授权
@@ -326,7 +340,7 @@ export class BookImporter {
   static async importAndLocate(ctx: common.UIAbilityContext, sink: ImportSink, uri: string): Promise<string> {
     const fileName = BookImporter.nameFromUri(uri);
     if (!BookImporter.formatOf(fileName)) {
-      sink.importFinished('暂不支持这种文件格式（支持 EPUB / TXT / PDF）');
+      sink.importFinished('暂不支持这种文件格式（支持 EPUB / TXT / PDF / MD / CBZ / MOBI）');
       return '';
     }
     let hash = '';
@@ -433,6 +447,38 @@ export class BookImporter {
           opened.book.release();
         } else if (opened.needPassword) {
           sink.importFinished('这本 PDF 设有打开密码，暂不支持导入');
+          if (!fromFolder) BookFiles.unlink(localPath);
+          return 'failed';
+        }
+      } else if (format === 'md') {
+        const mdPath = fromFolder ? await BookImporter.cachedSource(ctx, uri, hash, 'md') : localPath;
+        const book = MarkdownBook.open(mdPath, title);
+        if (book) {
+          if (book.info.title && book.info.title !== '未命名') title = book.info.title;
+          if (book.info.author) author = book.info.author;
+          subjects = cleanSubjects(book.info.subjects);
+        }
+      } else if (format === 'cbz') {
+        const cbzPath = fromFolder ? await BookImporter.cachedSource(ctx, uri, hash, 'cbz') : localPath;
+        const book = await CbzBook.open(cbzPath, BookFiles.cbzWorkDir(ctx, hash), title);
+        if (book) {
+          subjects = cleanSubjects(book.info.subjects);
+          if (book.coverPath) {
+            coverPath = await CoverStore.fromImageFile(ctx, hash, book.coverPath);
+          }
+        }
+      } else if (format === 'mobi') {
+        const mobiPath = fromFolder ? await BookImporter.cachedSource(ctx, uri, hash, 'mobi') : localPath;
+        const opened = MobiBook.open(mobiPath, BookFiles.mobiWorkDir(ctx, hash), title);
+        if (opened.book) {
+          if (opened.book.info.title && opened.book.info.title !== '未命名') title = opened.book.info.title;
+          if (opened.book.info.author) author = opened.book.info.author;
+          subjects = cleanSubjects(opened.book.info.subjects);
+          if (opened.book.coverPath) {
+            coverPath = await CoverStore.fromImageFile(ctx, hash, opened.book.coverPath);
+          }
+        } else if (opened.error) {
+          sink.importFinished(opened.error);
           if (!fromFolder) BookFiles.unlink(localPath);
           return 'failed';
         }
@@ -576,6 +622,8 @@ export class BookImporter {
     BookFiles.unlink(book.localPath);
     BookFiles.unlink(CoverStore.pathOf(ctx, book.id));
     BookFiles.removeTree(BookFiles.epubWorkDir(ctx, book.id));
+    BookFiles.removeTree(BookFiles.cbzWorkDir(ctx, book.id));
+    BookFiles.removeTree(BookFiles.mobiWorkDir(ctx, book.id));
     BookFiles.unlink(BookFiles.txtIndexPath(ctx, book.id));
     BookFiles.unlink(BookFiles.txtIndexPath(ctx, book.id) + '.utf8');
     BookFiles.unlink(BookFiles.cachePathFor(ctx, book.id, book.format));

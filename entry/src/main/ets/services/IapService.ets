@@ -17,6 +17,7 @@ export interface IapProductDisplay {
 export interface IapActionResult {
   success: boolean;
   message: string;
+  alreadyOwned?: boolean;
 }
 
 export interface IapCatalog {
@@ -153,9 +154,14 @@ export class IapService {
       await IapService.finishOrder(context, payload.purchaseToken, payload.purchaseOrderId);
       return { success: true, message: '已解锁棱镜阅读器 Pro' };
     } catch (e) {
+      const code: number | undefined = (e as BusinessError)?.code;
       hilog.error(0x0001, TAG, 'purchase failed product=%{public}s err=%{public}s',
         AppConstants.IAP_PRO, IapService.errText(e));
-      return { success: false, message: `支付未完成：${IapService.friendlyError(e)}` };
+      return {
+        success: false,
+        message: `支付未完成：${IapService.friendlyError(e)}`,
+        alreadyOwned: code === 1001860051
+      };
     }
   }
 

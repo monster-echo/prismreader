@@ -1,10 +1,14 @@
 import { Colors } from '../common/Colors';
+import { pasteboard } from '@kit.BasicServicesKit';
 import { pdfService, pdfViewManager, PdfView } from '@kit.PDFKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { AnnotationColor, AnnotationRecord } from '../book/Model';
+import { hexToRgb } from '../book/ColorUtil';
 import { PdfBook, PdfCrop, PdfOutlineItem } from '../book/PdfBook';
 import { ReaderTheme } from '../common/Types';
 import { Chip, SheetHeader, ThemeSlider } from '../reader/ReaderSheets';
 import { ReaderThemes } from '../reader/ReaderThemes';
+import { AppStore } from '../services/AppStore';
 
 const TAG = 'PrismPdfView';
 /** 夜间反色：按亮度阈值把白底映射为深色、黑字映射为浅灰（SDK 26 的按亮度映射版 invert）。 */
@@ -27,6 +31,7 @@ function log(msg: string, e?: Object): void {
 export struct PdfContent {
   @Param @Require pdf: PdfBook;
   @Param @Require theme: ReaderTheme;
+  @Param bookId: string = '';
   @Param topPadVp: number = 44;
   @Param bottomPadVp: number = 92;
   @Param barsVisible: boolean = false;
@@ -38,10 +43,14 @@ export struct PdfContent {
   @Param query: string = '';
   @Param turnTick: number = 0;
   @Param turnDir: number = 1;
+  @Param zoomTick: number = 0;
+  @Param zoomDir: number = 1;
   @Param onToggleBars: () => void = () => {};
   @Param onPage: (page: number) => void = () => {};
   @Param onToast: (msg: string) => void = () => {};
+  @Param onLookupWord: (word: string) => void = () => {};
 
+  @Local store: AppStore = AppStore.getInstance();
   @Local viewW: number = 0;
   @Local viewH: number = 0;
   @Local current: number = 0;
@@ -49,24 +58,22 @@ export struct PdfContent {
   @Local searching: boolean = false;
   @Local hitTotal: number = 0;
   @Local hitIndex: number = 0;
+  @Local selText: string = '';
+  @Local selPage: number = 0;
+  @Local noteEditing: boolean = false;
+  @Local noteDraft: string = '';
+  @Local noteColor: AnnotationColor = 'yellow';
 
   private controller: pdfViewManager.PdfController = new pdfViewManager.PdfController();
   private docLoaded: boolean = false;
+  private readyForZoomSave: boolean = false;
   private lastJump: number = -1;
   private lastQuery: string = '';
   private pendingJumpPage: number = -1;
   private cropToken: number = 0;
   private baseZoom: number = 0;
   private doubleTappedZoomed: boolean = false;
-  private touchDownX: number = 0;
-  private touchDownY: number = 0;
-  private touchDownAt: number = 0;
-  private touchMoved: boolean = false;
-  private touchMulti: boolean = false;
-  private lastTapAt: number = 0;
-  private lastTapX: number = 0;
-  private lastTapY: number = 0;
-  private singleTapTimer: number = -1;
+  private noteCtrl: TextAreaController = new TextAreaController();
 
   aboutToAppear(): void {
     const initPage = this.clampPage(this.jumpTo >= 0 ? this.jumpTo : 0);
@@ -75,37 +82,33 @@ export struct PdfContent {
     this.controller.registerPageChangedListener((pageIndex: number): void => {
       this.onNativePageChanged(pageIndex);
     });
-    this.controller.registerImageSelectedListener((param: pdfViewManager.ImageSelectedParam): void => {
-      const hasBuf = !!(param && param.buffer && param.buffer.byteLength > 0);
-      log(`imageSelected hasBuf=${hasBuf}`);
-      if (hasBuf && this.docLoaded) {
-        try {
-          const z = this.controller.getPageZoom();
-          const fit = this.controller.getPageFit();
-          if (z > 0.05) {
-            this.controller.setPageFit(pdfService.PageFit.FIT_NONE);
-            this.controller.setPageZoom(z === 1 ? 1.001 : z);
-            if (z === 1) {
-              this.controller.setPageZoom(1);
-            }
-            if (fit !== pdfService.PageFit.FIT_NONE && !this.doubleTappedZoomed && !this.crop) {
-              this.controller.setPageFit(fit);
-            }
-          }
-        } catch (_e) {
-          // ignore
-        }
+    this.controller.registerScaleChangedListener((scale: number): void => {
+      if (this.docLoaded && this.readyForZoomSave && this.bookId && scale >= 0.1 && scale <= 10) {
+        this.store.setPdfZoom(this.bookId, scale);
       }
+    });
+    this.controller.registerTextSelectedListener((param: pdfViewManager.TextSelectedParam): void => {
+      const txt = param && param.text ? param.text.trim() : '';
+      if (txt) {
+        let pageIdx = this.current;
+        if (param.pdfRect && param.pdfRect.length > 0 && typeof param.pdfRect[0].pageIndex === 'number') {
+          pageIdx = param.pdfRect[0].pageIndex;
+        }
+        this.selText = txt;
+        this.selPage = this.clampPage(pageIdx);
+      } else if (!this.noteEditing) {
+        this.selText = '';
+      }
+    });
+    this.controller.registerImageSelectedListener((_param: pdfViewManager.ImageSelectedParam): void => {
+      // 仅记录监听以免 PdfView 默认弹出系统保存菜单
     });
     this.loadNativeDocument(initPage);
   }
 
   aboutToDisappear(): void {
     this.cropToken++;
-    if (this.singleTapTimer >= 0) {
-      clearTimeout(this.singleTapTimer);
-      this.singleTapTimer = -1;
-    }
+    this.readyForZoomSave = false;
     if (this.docLoaded) {
       this.docLoaded = false;
       try {
@@ -143,7 +146,7 @@ export struct PdfContent {
       this.loading = false;
       this.pendingJumpPage = initPage;
       this.applyDisplayMode();
-      // 等待原生 PdfView 完成首帧视口测量后再确认一次适应模式与初始页码
+      // 等待原生 PdfView 完成首帧视口测量后再确认一次适应模式、初始页码与记忆缩放
       setTimeout((): void => {
         if (!this.docLoaded) return;
         this.applyDisplayMode();
@@ -154,19 +157,26 @@ export struct PdfContent {
             // ignore
           }
         }
-        if (this.crop) {
-          this.applyCropZoom(initPage);
-        }
         try {
           const z = this.controller.getPageZoom();
           if (z > 0.05) {
             this.baseZoom = z;
           }
-          log(`PdfView ready: page=${this.controller.getPageIndex()}, fit=${this.controller.getPageFit()}, zoom=${z.toFixed(2)}`);
+          const savedZoom = this.bookId ? this.store.getPdfZoom(this.bookId) : 0;
+          if (this.crop) {
+            this.applyCropZoom(initPage);
+          } else if (savedZoom >= 0.1 && Math.abs(savedZoom - z) > 0.06) {
+            this.controller.setPageFit(pdfService.PageFit.FIT_NONE);
+            this.controller.setPageZoom(savedZoom);
+            this.doubleTappedZoomed = z > 0.05 && savedZoom > z * 1.25;
+          }
+          this.applyPageTextHighlights(initPage);
+          this.readyForZoomSave = true;
+          log(`PdfView ready: page=${this.controller.getPageIndex()}, fit=${this.controller.getPageFit()}, zoom=${this.controller.getPageZoom().toFixed(2)}`);
         } catch (_e) {
-          // ignore
+          this.readyForZoomSave = true;
         }
-      }, 100);
+      }, 120);
       if (this.query && this.query.trim()) {
         this.runSearch(this.query.trim());
       }
@@ -343,6 +353,29 @@ export struct PdfContent {
     this.jump(this.current + (this.turnDir >= 0 ? 1 : -1));
   }
 
+  /** 桌面快捷键缩放：Ctrl + / - / 0。 */
+  @Monitor('zoomTick')
+  onZoomTick(): void {
+    if (this.zoomTick <= 0 || !this.docLoaded) return;
+    try {
+      const cur = this.controller.getPageZoom();
+      const base = this.baseZoom > 0.05 ? this.baseZoom : 1;
+      if (this.zoomDir === 0) {
+        this.doubleTappedZoomed = false;
+        this.controller.enablePageDrag(true, true);
+        this.controller.setPageFit(this.targetPageFit());
+        if (this.bookId) this.store.setPdfZoom(this.bookId, base);
+      } else {
+        const next = Math.min(5, Math.max(0.4, cur + (this.zoomDir > 0 ? 0.2 : -0.2)));
+        this.controller.setPageFit(pdfService.PageFit.FIT_NONE);
+        this.controller.setPageZoom(next);
+        this.doubleTappedZoomed = next > base * 1.25;
+      }
+    } catch (_e) {
+      // ignore
+    }
+  }
+
   jump(page: number): void {
     const p = this.clampPage(page);
     this.lastJump = p;
@@ -374,7 +407,93 @@ export struct PdfContent {
     if (p !== this.current) {
       this.current = p;
       this.onPage(p);
+      this.applyPageTextHighlights(p);
     }
+  }
+
+  private argbOf(colorId: AnnotationColor): number {
+    const rgb = hexToRgb(ReaderThemes.markSwatch(colorId));
+    return ((0x66 << 24) | (rgb[0] << 16) | (rgb[1] << 8) | rgb[2]) >>> 0;
+  }
+
+  private applyPageTextHighlights(page: number): void {
+    if (!this.docLoaded || !this.bookId || this.lastQuery) return;
+    const list = this.store.annotationsFor(this.bookId);
+    const texts: string[] = [];
+    let color = this.argbOf('yellow');
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i];
+      if (a.type !== 'bookmark' && a.chapter === page && a.quoteText.trim()) {
+        texts.push(a.quoteText.trim());
+        color = this.argbOf(a.color);
+      }
+    }
+    if (texts.length > 0) {
+      try {
+        this.controller.setHighlightText(page, texts, color);
+      } catch (_e) {
+        // ignore
+      }
+    }
+  }
+
+  private async savePdfHighlight(color: AnnotationColor): Promise<void> {
+    const text = this.selText.trim();
+    if (!text || !this.bookId) return;
+    const record: AnnotationRecord = {
+      id: `${this.bookId}_pdf_hl_${this.selPage}_${Date.now()}`,
+      bookId: this.bookId,
+      type: 'highlight',
+      chapter: this.selPage,
+      start: 0,
+      end: text.length,
+      quoteText: text,
+      noteText: '',
+      color: color,
+      createdAt: Date.now()
+    };
+    await this.store.addAnnotation(record);
+    this.selText = '';
+    this.applyPageTextHighlights(this.selPage);
+    this.onToast('已保存高亮');
+  }
+
+  private async savePdfNote(): Promise<void> {
+    const text = this.selText.trim();
+    if (!text || !this.bookId) return;
+    const note = this.noteDraft.trim();
+    const record: AnnotationRecord = {
+      id: `${this.bookId}_pdf_nt_${this.selPage}_${Date.now()}`,
+      bookId: this.bookId,
+      type: note ? 'note' : 'highlight',
+      chapter: this.selPage,
+      start: 0,
+      end: text.length,
+      quoteText: text,
+      noteText: note,
+      color: this.noteColor,
+      createdAt: Date.now()
+    };
+    await this.store.addAnnotation(record);
+    this.noteEditing = false;
+    this.noteDraft = '';
+    this.selText = '';
+    this.applyPageTextHighlights(this.selPage);
+    this.onToast(note ? '批注已保存' : '已保存高亮');
+  }
+
+  private copySelected(): void {
+    const text = this.selText.trim();
+    if (!text) return;
+    try {
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+      pasteboard.getSystemPasteboard().setData(data).then((): void => {
+        this.onToast('已复制');
+      }).catch((): void => {});
+    } catch (_e) {
+      // ignore
+    }
+    this.selText = '';
   }
 
   /** 双击缩放：在默认适应大小与 2 倍放大之间切换（不触发单击菜单）。 */
@@ -422,60 +541,11 @@ export struct PdfContent {
   }
 
   private handleSingleTap(): void {
-    log(`singleTap toggleBars barsVisible=${this.barsVisible}`);
-    this.onToggleBars();
-  }
-
-  /**
-   * 旁路监听触摸事件来识别单击/双击，完全不拦截原生 PdfView 的滚动、惯性飞滑和双指缩放。
-   * 双击会取消待触发的单击定时器，确保双击缩放绝不会弹出菜单。
-   */
-  private onContainerTouch(e: TouchEvent): void {
-    if (e.touches.length > 1) {
-      this.touchMulti = true;
+    if (this.selText) {
+      this.selText = '';
       return;
     }
-    const t = e.touches.length > 0 ? e.touches[0] : (e.changedTouches.length > 0 ? e.changedTouches[0] : null);
-    if (!t) return;
-    if (e.type === TouchType.Down) {
-      this.touchDownX = t.x;
-      this.touchDownY = t.y;
-      this.touchDownAt = Date.now();
-      this.touchMoved = false;
-      this.touchMulti = false;
-    } else if (e.type === TouchType.Move) {
-      if (Math.hypot(t.x - this.touchDownX, t.y - this.touchDownY) > 10) {
-        this.touchMoved = true;
-      }
-    } else if (e.type === TouchType.Up) {
-      const now = Date.now();
-      if (this.touchMoved || this.touchMulti || this.touchDownAt <= 0 || now - this.touchDownAt > 280) {
-        return;
-      }
-      const x = this.touchDownX;
-      const y = this.touchDownY;
-      if (this.lastTapAt > 0 && now - this.lastTapAt < 360 && Math.hypot(x - this.lastTapX, y - this.lastTapY) < 48) {
-        if (this.singleTapTimer >= 0) {
-          clearTimeout(this.singleTapTimer);
-          this.singleTapTimer = -1;
-        }
-        this.lastTapAt = 0;
-        this.toggleDoubleTapZoom();
-      } else {
-        this.lastTapAt = now;
-        this.lastTapX = x;
-        this.lastTapY = y;
-        if (this.singleTapTimer >= 0) {
-          clearTimeout(this.singleTapTimer);
-        }
-        this.singleTapTimer = setTimeout((): void => {
-          this.singleTapTimer = -1;
-          this.handleSingleTap();
-        }, 300);
-      }
-    } else if (e.type === TouchType.Cancel) {
-      this.touchMoved = true;
-    }
+    this.onToggleBars();
   }
 
   // ------------------------------------------------------------------ 渲染
@@ -551,6 +621,124 @@ export struct PdfContent {
         .backgroundColor(this.night ? Colors.glassNight : Colors.glassWhite)
         .position({ x: 12, y: this.topPadVp + 12 })
       }
+
+      if (this.selText && !this.noteEditing) {
+        Row({ space: 6 }) {
+          this.pdfColorDot('yellow')
+          this.pdfColorDot('green')
+          this.pdfColorDot('blue')
+          this.pdfColorDot('pink')
+          Divider().vertical(true).height(18).color(this.theme.line).margin({ left: 2, right: 2 })
+          Text('批注')
+            .fontSize(13)
+            .fontColor(this.theme.ink)
+            .padding({ left: 6, right: 6, top: 6, bottom: 6 })
+            .onClick((): void => {
+              this.noteDraft = '';
+              this.noteColor = 'yellow';
+              this.noteEditing = true;
+            })
+          Text('查词')
+            .fontSize(13)
+            .fontColor(this.theme.ink)
+            .padding({ left: 6, right: 6, top: 6, bottom: 6 })
+            .onClick((): void => {
+              const w = this.selText;
+              this.selText = '';
+              this.onLookupWord(w);
+            })
+          Text('复制')
+            .fontSize(13)
+            .fontColor(this.theme.ink)
+            .padding({ left: 6, right: 6, top: 6, bottom: 6 })
+            .onClick((): void => this.copySelected())
+          Text('×')
+            .fontSize(16)
+            .fontColor(this.theme.sub)
+            .padding({ left: 6, right: 6, top: 4, bottom: 4 })
+            .onClick((): void => {
+              this.selText = '';
+            })
+        }
+        .height(44)
+        .padding({ left: 10, right: 8 })
+        .borderRadius(14)
+        .backgroundColor(this.theme.bar)
+        .border({ width: 0.8, color: this.theme.line })
+        .shadow({ radius: 14, color: Colors.scrim20, offsetY: 4 })
+        .position({ x: Math.max(12, this.viewW / 2 - 175), y: Math.max(this.topPadVp + 16, this.viewH - this.bottomPadVp - 56) })
+        .zIndex(16)
+        .onTouch((e: TouchEvent): void => {
+          e.stopPropagation();
+        })
+      }
+
+      if (this.noteEditing) {
+        Column() {
+          Column({ space: 12 }) {
+            Text('PDF 批注')
+              .fontSize(16)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.theme.ink)
+              .width('100%')
+            Text(`「${this.selText.substring(0, 60)}${this.selText.length > 60 ? '…' : ''}」`)
+              .fontSize(12)
+              .lineHeight(18)
+              .fontColor(this.theme.sub)
+              .width('100%')
+              .maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            TextArea({ text: this.noteDraft, placeholder: '写下你的想法…', controller: this.noteCtrl })
+              .fontSize(15)
+              .height(110)
+              .backgroundColor(this.theme.paper)
+              .fontColor(this.theme.ink)
+              .placeholderColor(this.theme.sub)
+              .onChange((v: string): void => {
+                this.noteDraft = v;
+                this.noteCtrl.caretPosition(v.length);
+              })
+            Row({ space: 12 }) {
+              Button('取消')
+                .layoutWeight(1)
+                .height(42)
+                .fontSize(14)
+                .fontColor(this.theme.ink)
+                .backgroundColor(this.theme.paper)
+                .borderRadius(10)
+                .onClick((): void => {
+                  this.noteEditing = false;
+                })
+              Button('保存')
+                .layoutWeight(1)
+                .height(42)
+                .fontSize(14)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Color.White)
+                .backgroundColor(ReaderThemes.accent(this.theme))
+                .borderRadius(10)
+                .onClick((): void => {
+                  this.savePdfNote().catch((): void => {});
+                })
+            }
+            .width('100%')
+          }
+          .width('86%')
+          .constraintSize({ maxWidth: 460 })
+          .padding(20)
+          .borderRadius(16)
+          .backgroundColor(this.theme.bar)
+          .border({ width: 0.8, color: this.theme.line })
+        }
+        .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.Center)
+        .backgroundColor(Colors.scrim40)
+        .zIndex(20)
+        .onTouch((e: TouchEvent): void => {
+          e.stopPropagation();
+        })
+      }
     }
     .width('100%')
     .height('100%')
@@ -563,6 +751,19 @@ export struct PdfContent {
         this.viewH = h;
       }
     })
+  }
+
+  @Builder
+  pdfColorDot(c: AnnotationColor) {
+    Column()
+      .width(22)
+      .height(22)
+      .borderRadius(11)
+      .backgroundColor(ReaderThemes.markSwatch(c))
+      .border({ width: 1, color: this.theme.line })
+      .onClick((): void => {
+        this.savePdfHighlight(c).catch((): void => {});
+      })
   }
 }
 

@@ -244,4 +244,19 @@ export class PageRenderer {
     }
     return -1;
   }
+
+  /** 页内图片命中测试：点击落在插图矩形内返回对应 ImageBlock。 */
+  static imageAt(layout: ChapterLayout, page: PageModel, x: number, y: number, marginLeft: number): ImageBlock | null {
+    for (let i = 0; i < page.items.length; i++) {
+      const item = page.items[i];
+      const lb = layout.blocks[item.blockIndex];
+      if (lb.kind !== 'image') continue;
+      const left = marginLeft + Math.max(0, (layout.contentWidth - lb.imageW) / 2);
+      const top = item.y;
+      if (x >= left - EPS && x <= left + lb.imageW + EPS && y >= top - EPS && y <= top + lb.imageH + EPS) {
+        return lb.block as ImageBlock;
+      }
+    }
+    return null;
+  }
 }

@@ -8,6 +8,7 @@ import { BackupBundle, previewBackup } from '../book/BackupFormat';
 import { AppConstants } from '../common/Constants';
 import { LegalDocParams } from '../common/Types';
 import { AppStore } from '../services/AppStore';
+import { WebDavSync } from '../services/WebDavSync';
 import { SectionLabel, SettingsNavRow, SettingsSwitchRow } from '../components/AppWidgets';
 
 /** 我的：Pro 状态、阅读偏好、数据自主、关于。所有配置都落本机，不出现账号。 */
@@ -17,6 +18,12 @@ export struct SettingsPage {
   @Param onOpenPro: () => void = (): void => {};
 
   @Local store: AppStore = AppStore.getInstance();
+  @Local dav: WebDavSync = WebDavSync.getInstance();
+  @Local davUrl: string = '';
+  @Local davUser: string = '';
+  @Local davPass: string = '';
+  @Local davAutoSync: boolean = false;
+  @Local davBusy: boolean = false;
   @Local restoreOpen: boolean = false;
   @Local section: string = '';
   @Local pending: BackupBundle | null = null;
@@ -32,6 +39,43 @@ export struct SettingsPage {
     } catch (_e) {
       // 预览器 / 宿主测试拿不到包信息时用 AppScope 里的版本兜底
     }
+    this.dav.ensureLoaded(this.store.database).then((): void => {
+      this.davUrl = this.dav.config.url;
+      this.davUser = this.dav.config.username;
+      this.davPass = this.dav.config.password;
+      this.davAutoSync = this.dav.config.autoSync;
+    }).catch((): void => {});
+  }
+
+  private async saveDavConfig(): Promise<void> {
+    const hasUrl = this.davUrl.trim().length > 0;
+    await this.dav.saveConfig(this.store.database, {
+      enabled: hasUrl,
+      url: this.davUrl.trim(),
+      username: this.davUser.trim(),
+      password: this.davPass,
+      autoSync: this.davAutoSync,
+      lastSyncAt: this.dav.config.lastSyncAt,
+      lastStatus: this.dav.config.lastStatus
+    });
+  }
+
+  private async testDav(): Promise<void> {
+    if (this.davBusy) return;
+    this.davBusy = true;
+    await this.saveDavConfig();
+    const res = await this.dav.testConnection(this.dav.config);
+    this.davBusy = false;
+    this.onToast(res.message);
+  }
+
+  private async syncDavNow(): Promise<void> {
+    if (this.davBusy) return;
+    this.davBusy = true;
+    await this.saveDavConfig();
+    const res = await this.dav.syncNow(this.store, false);
+    this.davBusy = false;
+    this.onToast(res.message);
   }
 
   private push(url: string, params?: Object): void {
@@ -300,6 +344,104 @@ export struct SettingsPage {
           })
         }
         .width('100%')
+        .borderRadius(14)
+        .backgroundColor($r('app.color.bg_secondary'))
+        .border({ width: 0.8, color: $r('app.color.border_subtle') })
+
+        SectionLabel({ title: 'WebDAV 云同步' })
+        Column({ space: 10 }) {
+          TextInput({ text: this.davUrl, placeholder: 'WebDAV 地址（如 https://dav.jianguoyun.com/dav/prism/）' })
+            .height(40)
+            .fontSize(13)
+            .fontColor($r('app.color.text_primary'))
+            .placeholderColor($r('app.color.text_muted'))
+            .backgroundColor($r('app.color.bg_primary'))
+            .borderRadius(8)
+            .border({ width: 0.8, color: $r('app.color.field_border') })
+            .onChange((v: string): void => {
+              this.davUrl = v;
+            })
+          TextInput({ text: this.davUser, placeholder: '用户名 / 邮箱' })
+            .height(40)
+            .fontSize(13)
+            .fontColor($r('app.color.text_primary'))
+            .placeholderColor($r('app.color.text_muted'))
+            .backgroundColor($r('app.color.bg_primary'))
+            .borderRadius(8)
+            .border({ width: 0.8, color: $r('app.color.field_border') })
+            .onChange((v: string): void => {
+              this.davUser = v;
+            })
+          TextInput({ text: this.davPass, placeholder: '应用密码 / Token' })
+            .type(InputType.Password)
+            .height(40)
+            .fontSize(13)
+            .fontColor($r('app.color.text_primary'))
+            .placeholderColor($r('app.color.text_muted'))
+            .backgroundColor($r('app.color.bg_primary'))
+            .borderRadius(8)
+            .border({ width: 0.8, color: $r('app.color.field_border') })
+            .onChange((v: string): void => {
+              this.davPass = v;
+            })
+
+          Row() {
+            Column({ space: 2 }) {
+              Text('启动时自动同步')
+                .fontSize(14)
+                .fontColor($r('app.color.text_primary'))
+              Text('智能合并阅读进度、书签与批注')
+                .fontSize(11)
+                .fontColor($r('app.color.text_muted'))
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
+            Toggle({ type: ToggleType.Switch, isOn: this.davAutoSync })
+              .selectedColor($r('app.color.accent_blue'))
+              .onChange((on: boolean): void => {
+                this.davAutoSync = on;
+                this.saveDavConfig().catch((): void => {});
+              })
+          }
+          .width('100%')
+          .padding({ top: 2, bottom: 2 })
+
+          Row({ space: 10 }) {
+            Button(this.davBusy ? '处理中…' : '测试连接')
+              .layoutWeight(1)
+              .height(38)
+              .fontSize(13)
+              .fontColor($r('app.color.text_primary'))
+              .backgroundColor($r('app.color.bg_primary'))
+              .border({ width: 0.8, color: $r('app.color.border_subtle') })
+              .borderRadius(9)
+              .enabled(!this.davBusy)
+              .onClick((): void => {
+                this.testDav();
+              })
+            Button(this.davBusy ? '同步中…' : '立即同步')
+              .layoutWeight(1)
+              .height(38)
+              .fontSize(13)
+              .fontColor(Color.White)
+              .backgroundColor($r('app.color.accent_solid'))
+              .borderRadius(9)
+              .enabled(!this.davBusy)
+              .onClick((): void => {
+                this.syncDavNow();
+              })
+          }
+          .width('100%')
+
+          if (this.dav.config.lastStatus) {
+            Text(`${this.dav.config.lastStatus}${this.dav.config.lastSyncAt > 0 ? ' · ' + formatDate(this.dav.config.lastSyncAt, true) : ''}`)
+              .fontSize(11)
+              .fontColor($r('app.color.text_muted'))
+              .width('100%')
+          }
+        }
+        .width('100%')
+        .padding(14)
         .borderRadius(14)
         .backgroundColor($r('app.color.bg_secondary'))
         .border({ width: 0.8, color: $r('app.color.border_subtle') })

@@ -2,7 +2,7 @@ import { suite, ok, eq } from './harness';
 import { bookNotesToMarkdown, countAnnotations, groupByChapter } from '../entry/src/main/ets/book/NotesExport';
 import { buildBackup, parseBackup, previewBackup, mergeBackup, BackupData, BackupBundle } from '../entry/src/main/ets/book/BackupFormat';
 import { searchInText } from '../entry/src/main/ets/book/TextSearch';
-import { AnnotationRecord, BookRecord, newLocator, formatDuration, formatBytes } from '../entry/src/main/ets/book/Model';
+import { AnnotationRecord, BookRecord, newLocator, formatDuration, formatBytes, estimateRemainMinutes, formatRemainEta } from '../entry/src/main/ets/book/Model';
 
 function ann(id: string, book: string, chapter: number, start: number, type: string, quote: string, note: string = ''): AnnotationRecord {
   return { id: id, bookId: book, type: type as AnnotationRecord['type'], chapter: chapter, start: start, end: start + quote.length,
@@ -115,4 +115,8 @@ suite('formatters', () => {
   eq(formatBytes(512), '512 B', 'bytes');
   eq(formatBytes(2048), '2 KB', 'KB');
   eq(formatBytes(3 * 1024 * 1024), '3.0 MB', 'MB');
+  eq(estimateRemainMinutes(0.25, 10 * 60000, 99), 30, 'eta by reading speed');
+  eq(estimateRemainMinutes(0.01, 1000, 18), 18, 'eta fallback when early');
+  eq(estimateRemainMinutes(0.996, 10 * 60000, 5), 0, 'eta zero when finished');
+  eq(formatRemainEta(75), '预计还需 1 小时 15 分钟', 'eta hours+mins');
 });

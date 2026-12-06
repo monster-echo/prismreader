@@ -17,6 +17,13 @@ export interface SectionRef {
   title: string;
 }
 
+export interface ResolvedLink {
+  chapter: number;
+  /** 不带 # 的锚点 id */
+  fragment: string;
+  externalUrl: string;
+}
+
 export interface TextBookSource {
   info: BookInfo;
   sections: SectionRef[];
@@ -30,4 +37,6 @@ export interface TextBookSource {
   anchorsOf(index: number): Map<string, number>;
   /** 图片 src → 可解码的绝对路径；没有图片的来源可以不实现 */
   imagePath?(src: string): string;
+  /** 正文超链接解析（章序号 + 锚点 / 外链） */
+  resolveLink?(fromChapter: number, href: string): ResolvedLink | null;
 }

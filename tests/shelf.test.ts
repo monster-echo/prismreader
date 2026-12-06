@@ -34,6 +34,12 @@ const books: BookRecord[] = [
   book('e', '旧书', '作者', 'txt', 500, 0, 0, { missing: true })
 ];
 
+const extraBooks: BookRecord[] = [
+  book('f', '设计笔记', '李雷', 'md', 600, 0, 0),
+  book('g', '七龙珠', '鸟山明', 'cbz', 700, 0, 0),
+  book('h', '基地', '阿西莫夫', 'mobi', 800, 0, 0)
+];
+
 suite('shelf sort', () => {
   eq(sortBooks(books, 'recent').map((b: BookRecord): string => b.id), ['c', 'a', 'd', 'e', 'b'], 'recent first, unread by added');
   eq(sortBooks(books, 'added').map((b: BookRecord): string => b.id), ['e', 'd', 'c', 'b', 'a'], 'added desc');
@@ -72,6 +78,12 @@ suite('shelf labels', () => {
   eq(formatLabel('epub'), 'EPUB', 'epub label');
   eq(formatLabel('pdf'), 'PDF', 'pdf label');
   eq(formatLabel('txt'), 'TXT', 'txt label');
+  eq(formatLabel('md'), 'MD', 'md label');
+  eq(formatLabel('cbz'), 'CBZ', 'cbz label');
+  eq(formatLabel('mobi'), 'MOBI', 'mobi label');
+  eq(filterBooks(extraBooks, 'md').map((b: BookRecord): string => b.id), ['f'], 'format md');
+  eq(filterBooks(extraBooks, 'cbz').map((b: BookRecord): string => b.id), ['g'], 'format cbz');
+  eq(filterBooks(extraBooks, 'mobi').map((b: BookRecord): string => b.id), ['h'], 'format mobi');
   eq(shelfSubtitle(books[0]), '已读 42%', 'progress subtitle');
   eq(shelfSubtitle(books[3]), '已读完', 'finished subtitle');
   eq(shelfSubtitle(books[1]), 'Bryant', 'author for unread');

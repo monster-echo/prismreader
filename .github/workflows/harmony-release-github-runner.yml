@@ -265,11 +265,18 @@ jobs:
           path: ${{ steps.artifact.outputs.path }}
           retention-days: 1
 
+      - name: Package GitHub Release archive
+        if: steps.signing.outputs.enabled == 'true' && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/harmony-v'))
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.version }}"
+          (cd /tmp && zip -q "${APP_SLUG}-${VERSION}.zip" "${APP_SLUG}-${VERSION}.app")
+
       - name: Upload to GitHub Release
         if: steps.signing.outputs.enabled == 'true' && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/harmony-v'))
         uses: softprops/action-gh-release@v2
         with:
-          files: /tmp/${{ env.APP_SLUG }}-${{ steps.version.outputs.version }}.app
+          files: /tmp/${{ env.APP_SLUG }}-${{ steps.version.outputs.version }}.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

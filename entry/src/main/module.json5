@@ -28,6 +28,10 @@
       {
         // 朗读退出阅读器 / 切后台后继续，和音乐播放器一样
         "name": "ohos.permission.KEEP_BACKGROUND_RUNNING"
+      },
+      {
+        // 读取网络类型与局域网 IP（朗读联网探测 / Wi-Fi 传书展示本机地址）
+        "name": "ohos.permission.GET_NETWORK_INFO"
       }
     ],
     "abilities": [
@@ -88,6 +92,30 @@
               {
                 "scheme": "content",
                 "type": "text/plain"
+              },
+              {
+                "scheme": "file",
+                "type": "text/markdown"
+              },
+              {
+                "scheme": "content",
+                "type": "text/markdown"
+              },
+              {
+                "scheme": "file",
+                "type": "application/x-mobipocket-ebook"
+              },
+              {
+                "scheme": "content",
+                "type": "application/x-mobipocket-ebook"
+              },
+              {
+                "scheme": "file",
+                "type": "application/vnd.comicbook+zip"
+              },
+              {
+                "scheme": "content",
+                "type": "application/vnd.comicbook+zip"
               }
             ]
           }

@@ -2,7 +2,7 @@
   "string": [
     {
       "name": "module_desc",
-      "value": "棱镜阅读器：纯本地 EPUB / TXT / PDF 阅读器"
+      "value": "棱镜阅读器：纯本地 EPUB / TXT / PDF / Markdown / CBZ / MOBI 阅读器"
     },
     {
       "name": "EntryAbility_desc",

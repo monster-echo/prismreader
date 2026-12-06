@@ -1,4 +1,5 @@
 import { Colors } from '../common/Colors';
+import { pasteboard } from '@kit.BasicServicesKit';
 import { promptAction } from '@kit.ArkUI';
 import { BookRecord, ShelfGroup, formatPercent } from '../book/Model';
 import {
@@ -19,6 +20,7 @@ import { TtsController } from '../services/TtsController';
 import { Layout } from '../common/Layout';
 import { AppConstants } from '../common/Constants';
 import { AppStore } from '../services/AppStore';
+import { WifiTransfer } from '../services/WifiTransfer';
 import { BookCover, EmptyHint, bookSubtitle } from '../components/AppWidgets';
 import { FeedsView } from '../feeds/FeedsView';
 
@@ -51,6 +53,16 @@ export struct ShelfPage {
   @Local metaTitle: string = '';
   @Local metaAuthor: string = '';
   @Local metaSubjects: string = '';
+  @Local wifi: WifiTransfer = WifiTransfer.getInstance();
+  @Local batchMode: boolean = false;
+  @Local selectedIds: string[] = [];
+  @Local batchGrouping: boolean = false;
+  @Local pendingDeleteBook: BookRecord | null = null;
+  @Local pendingBatchDeleteCount: number = 0;
+
+  aboutToDisappear(): void {
+    this.wifi.stop().catch((): void => {});
+  }
 
   // ------------------------------------------------------------------ 数据
 
@@ -75,7 +87,7 @@ export struct ShelfPage {
   }
 
   private filterChips(): string[] {
-    const out: string[] = ['all', 'reading', 'finished', 'subjects'];
+    const out: string[] = ['all', 'reading', 'finished', 'epub', 'txt', 'pdf', 'md', 'cbz', 'mobi', 'subjects'];
     for (let i = 0; i < this.store.groups.length; i++) {
       out.push(GROUP_FILTER_PREFIX + this.store.groups[i].id);
     }
@@ -106,12 +118,123 @@ export struct ShelfPage {
     if (id === 'all') return '全部';
     if (id === 'reading') return '在读';
     if (id === 'finished') return '已读完';
+    if (id === 'epub') return 'EPUB';
+    if (id === 'txt') return 'TXT';
+    if (id === 'pdf') return 'PDF';
+    if (id === 'md') return 'MD';
+    if (id === 'cbz') return 'CBZ';
+    if (id === 'mobi') return 'MOBI';
     if (id === 'subjects') return this.subjectName() || '分类';
     const gid = id.substring(GROUP_FILTER_PREFIX.length);
     for (let i = 0; i < this.store.groups.length; i++) {
       if (this.store.groups[i].id === gid) return this.store.groups[i].name;
     }
     return '分组';
+  }
+
+  private toggleBatchMode(): void {
+    this.batchMode = !this.batchMode;
+    this.selectedIds = [];
+  }
+
+  private isSelected(id: string): boolean {
+    return this.selectedIds.indexOf(id) >= 0;
+  }
+
+  private toggleSelectBook(id: string): void {
+    const at = this.selectedIds.indexOf(id);
+    if (at >= 0) {
+      const next = this.selectedIds.slice();
+      next.splice(at, 1);
+      this.selectedIds = next;
+    } else {
+      this.selectedIds = this.selectedIds.concat([id]);
+    }
+  }
+
+  private selectAllVisible(): void {
+    const vis = this.visible();
+    if (this.selectedIds.length === vis.length && vis.length > 0) {
+      this.selectedIds = [];
+      return;
+    }
+    this.selectedIds = vis.map((b: BookRecord): string => b.id);
+  }
+
+  private openWifiTransfer(): void {
+    const ctx = this.store.getContext();
+    if (!ctx) return;
+    this.panel = 'wifi';
+    this.sheetOpen = true;
+    this.wifi.start(ctx, this.store).catch((): void => {});
+  }
+
+  private copyWifiUrl(): void {
+    if (!this.wifi.url) return;
+    try {
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, this.wifi.url);
+      pasteboard.getSystemPasteboard().setData(data).then((): void => {
+        this.onToast('传书地址已复制');
+      }).catch((): void => {});
+    } catch (_e) {
+      // ignore
+    }
+  }
+
+  private async batchFinishSelected(): Promise<void> {
+    if (this.selectedIds.length === 0) return;
+    const n = this.selectedIds.length;
+    await this.store.markBooksFinished(this.selectedIds, true);
+    this.selectedIds = [];
+    this.batchMode = false;
+    this.onToast(`已将 ${n} 本设为已读完`);
+  }
+
+  private openBatchGroups(): void {
+    if (this.selectedIds.length === 0) {
+      this.onToast('请先选择书籍');
+      return;
+    }
+    this.batchGrouping = true;
+    this.groupBook = null;
+    this.manageGroups = false;
+    this.pendingGroups = [];
+    this.newGroupName = '';
+    this.panel = 'groups';
+    this.sheetOpen = true;
+  }
+
+  private batchDeleteSelected(): void {
+    if (this.selectedIds.length === 0) return;
+    this.pendingDeleteBook = null;
+    this.pendingBatchDeleteCount = this.selectedIds.length;
+  }
+
+  private async executePendingDelete(): Promise<void> {
+    const single = this.pendingDeleteBook;
+    const batchCount = this.pendingBatchDeleteCount;
+    this.pendingDeleteBook = null;
+    this.pendingBatchDeleteCount = 0;
+    if (single) {
+      try {
+        await this.store.removeBook(single.id, true);
+        this.onToast('已移除');
+      } catch (_e) {
+        this.onToast('移除失败');
+      }
+      return;
+    }
+    if (batchCount > 0 && this.selectedIds.length > 0) {
+      const ids = this.selectedIds.slice();
+      this.selectedIds = [];
+      this.batchMode = false;
+      try {
+        await this.store.removeBooks(ids, true);
+        this.onToast(`已移除 ${ids.length} 本书`);
+      } catch (_e) {
+        this.onToast('移除失败');
+      }
+    }
   }
 
   // ------------------------------------------------------------------ 动作
@@ -159,19 +282,9 @@ export struct ShelfPage {
   }
 
   private confirmDelete(b: BookRecord): void {
-    // 长按菜单是子窗口，点「移除」后菜单还在收起动画里；立刻弹 Dialog 会被菜单窗口吞掉，
-    // 表现就是「点击无反应」。等菜单退场后再用当前页面的 PromptAction 弹确认框。
-    setTimeout((): void => {
-      this.getUIContext().getPromptAction().showDialog({
-        title: `移除《${b.title}》？`,
-        message: '会删除书架记录、划线与本机书籍副本；原文件（如果是从文件夹授权导入）不受影响。',
-        buttons: [{ text: '移除', color: Colors.danger }, { text: '取消', color: Colors.slate400 }]
-      }).then((res: promptAction.ShowDialogSuccessResponse): void => {
-        if (res.index === 0) {
-          this.store.removeBook(b.id, true).then((): void => this.onToast('已移除')).catch((): void => this.onToast('移除失败'));
-        }
-      }).catch((): void => this.onToast('无法打开确认框，请重试'));
-    }, 120);
+    // 使用页面内确认弹层代替子窗口 PromptAction，避免与长按菜单退场动画竞争导致点击无反应
+    this.pendingBatchDeleteCount = 0;
+    this.pendingDeleteBook = b;
   }
 
   private async startListening(b: BookRecord): Promise<void> {
@@ -261,6 +374,15 @@ export struct ShelfPage {
   }
 
   private async commitGroups(): Promise<void> {
+    if (this.batchGrouping && this.selectedIds.length > 0) {
+      await this.store.addBooksToGroup(this.selectedIds, this.pendingGroups);
+      this.onToast(`已将 ${this.selectedIds.length} 本加入分组`);
+      this.batchGrouping = false;
+      this.selectedIds = [];
+      this.batchMode = false;
+      this.closePanel();
+      return;
+    }
     const b = this.groupBook;
     if (b) {
       await this.store.setBookGroups(b.id, this.pendingGroups);
@@ -328,6 +450,12 @@ export struct ShelfPage {
             this.searchOpen = true;
           })
         if (this.mode === 'books') {
+          Text(this.batchMode ? '完成' : '管理')
+            .fontSize(14)
+            .fontWeight(this.batchMode ? FontWeight.Medium : FontWeight.Normal)
+            .fontColor(this.batchMode ? $r('app.color.accent_blue') : $r('app.color.text_secondary'))
+            .padding({ left: 8, right: 8, top: 10, bottom: 10 })
+            .onClick((): void => this.toggleBatchMode())
           Column() {
             SymbolGlyph(this.store.settings.shelfGrid ? $r('sys.symbol.list_bullet') : $r('sys.symbol.square_grid_2x2'))
               .fontSize(21)
@@ -360,6 +488,11 @@ export struct ShelfPage {
               value: '授权本地书库文件夹', action: (): void => {
                 this.importFolder();
               }
+            },
+            {
+              value: 'Wi-Fi 局域网传书', action: (): void => {
+                this.openWifiTransfer();
+              }
             }
           ])
         }
@@ -383,6 +516,8 @@ export struct ShelfPage {
         this.mode = id;
         this.searchOpen = false;
         this.query = '';
+        this.batchMode = false;
+        this.selectedIds = [];
       })
   }
 
@@ -487,8 +622,20 @@ export struct ShelfPage {
   @Builder
   gridItem(b: BookRecord) {
     Column({ space: 8 }) {
-      BookCover({ book: b, w: this.coverW(), h: Math.round(this.coverW() * 1.38), radius: 8 })
-        .width(this.coverW())
+      Stack({ alignContent: Alignment.TopEnd }) {
+        BookCover({ book: b, w: this.coverW(), h: Math.round(this.coverW() * 1.38), radius: 8 })
+          .width(this.coverW())
+        if (this.batchMode) {
+          SymbolGlyph(this.isSelected(b.id) ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.circle'))
+            .fontSize(22)
+            .fontColor([this.isSelected(b.id) ? $r('app.color.accent_blue') : Color.White])
+            .padding(6)
+            .backgroundColor(Colors.glassInk)
+            .borderRadius(14)
+            .margin(6)
+        }
+      }
+      .width(this.coverW())
       Text(b.title)
         .fontSize(12)
         .fontWeight(FontWeight.Medium)
@@ -505,13 +652,24 @@ export struct ShelfPage {
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
-    .onClick((): void => this.open(b))
+    .onClick((): void => {
+      if (this.batchMode) {
+        this.toggleSelectBook(b.id);
+      } else {
+        this.open(b);
+      }
+    })
     .bindContextMenu(this.bookMenu(b), ResponseType.LongPress)
   }
 
   @Builder
   listItem(b: BookRecord) {
     Row({ space: 12 }) {
+      if (this.batchMode) {
+        SymbolGlyph(this.isSelected(b.id) ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.circle'))
+          .fontSize(20)
+          .fontColor([this.isSelected(b.id) ? $r('app.color.accent_blue') : $r('app.color.text_muted')])
+      }
       BookCover({ book: b, w: 44, h: 60, radius: 5 })
       Column({ space: 3 }) {
         Text(b.title)
@@ -549,7 +707,13 @@ export struct ShelfPage {
     }
     .width('100%')
     .padding({ top: 12, bottom: 12 })
-    .onClick((): void => this.open(b))
+    .onClick((): void => {
+      if (this.batchMode) {
+        this.toggleSelectBook(b.id);
+      } else {
+        this.open(b);
+      }
+    })
     .bindContextMenu(this.bookMenu(b), ResponseType.LongPress)
   }
 
@@ -991,6 +1155,124 @@ export struct ShelfPage {
   }
 
   @Builder
+  wifiSheet() {
+    Column({ space: 14 }) {
+      Row() {
+        Text('Wi-Fi 局域网传书')
+          .fontSize(17)
+          .fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.text_primary'))
+        Blank()
+        Text('停止服务')
+          .fontSize(14)
+          .fontColor($r('app.color.accent_blue'))
+          .padding({ left: 12, top: 8, bottom: 8 })
+          .onClick((): void => {
+            this.wifi.stop().catch((): void => {});
+            this.closePanel();
+          })
+      }
+      .width('100%')
+
+      Text('保持电脑和本机在同一局域网，在浏览器打开下面地址即可拖入 EPUB / TXT / PDF / Markdown / CBZ / MOBI：')
+        .fontSize(13)
+        .lineHeight(20)
+        .fontColor($r('app.color.text_secondary'))
+        .width('100%')
+
+      if (this.wifi.error) {
+        Text(this.wifi.error)
+          .fontSize(13)
+          .fontColor($r('app.color.danger'))
+          .width('100%')
+      } else if (this.wifi.running && this.wifi.url) {
+        Row({ space: 10 }) {
+          Text(this.wifi.url)
+            .fontSize(16)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.accent_blue'))
+            .layoutWeight(1)
+          Button('复制地址')
+            .height(34)
+            .fontSize(12)
+            .fontColor(Color.White)
+            .backgroundColor($r('app.color.accent_solid'))
+            .borderRadius(8)
+            .onClick((): void => this.copyWifiUrl())
+        }
+        .width('100%')
+        .padding(14)
+        .borderRadius(12)
+        .backgroundColor($r('app.color.bg_secondary'))
+        .border({ width: 0.8, color: $r('app.color.border_subtle') })
+      } else {
+        Row({ space: 8 }) {
+          LoadingProgress().width(18).height(18).color($r('app.color.text_muted'))
+          Text('正在开启局域网传书服务…').fontSize(13).fontColor($r('app.color.text_muted'))
+        }
+      }
+
+      if (this.wifi.receivedCount > 0) {
+        Text(`本次已接收 ${this.wifi.receivedCount} 本${this.wifi.lastBook ? ' · 最近：' + this.wifi.lastBook : ''}`)
+          .fontSize(12)
+          .fontColor($r('app.color.success'))
+          .width('100%')
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .padding({ left: 20, right: 20, top: 14, bottom: 24 })
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  batchBar() {
+    Row({ space: 8 }) {
+      Text(this.selectedIds.length === this.visible().length && this.visible().length > 0 ? '取消全选' : '全选')
+        .fontSize(13)
+        .fontColor($r('app.color.accent_blue'))
+        .padding({ left: 4, right: 6, top: 8, bottom: 8 })
+        .onClick((): void => this.selectAllVisible())
+      Text(`已选 ${this.selectedIds.length} 本`)
+        .fontSize(12)
+        .fontColor($r('app.color.text_muted'))
+        .layoutWeight(1)
+      Button('加分组')
+        .height(34)
+        .fontSize(12)
+        .fontColor($r('app.color.text_primary'))
+        .backgroundColor($r('app.color.bg_primary'))
+        .border({ width: 0.8, color: $r('app.color.border_subtle') })
+        .borderRadius(8)
+        .enabled(this.selectedIds.length > 0)
+        .onClick((): void => this.openBatchGroups())
+      Button('标已读')
+        .height(34)
+        .fontSize(12)
+        .fontColor($r('app.color.text_primary'))
+        .backgroundColor($r('app.color.bg_primary'))
+        .border({ width: 0.8, color: $r('app.color.border_subtle') })
+        .borderRadius(8)
+        .enabled(this.selectedIds.length > 0)
+        .onClick((): void => {
+          this.batchFinishSelected().catch((): void => {});
+        })
+      Button('移除')
+        .height(34)
+        .fontSize(12)
+        .fontColor(Color.White)
+        .backgroundColor($r('app.color.danger_solid'))
+        .borderRadius(8)
+        .enabled(this.selectedIds.length > 0)
+        .onClick((): void => this.batchDeleteSelected())
+    }
+    .width('100%')
+    .padding({ left: 16, right: 16, top: 8, bottom: 10 })
+    .backgroundColor($r('app.color.bg_secondary'))
+    .border({ width: { top: 0.8 }, color: $r('app.color.divider') })
+  }
+
+  @Builder
   panelBody() {
     if (this.panel === 'groups') {
       this.groupSheet()
@@ -998,39 +1280,120 @@ export struct ShelfPage {
       this.subjectSheet()
     } else if (this.panel === 'meta') {
       this.metaSheet()
+    } else if (this.panel === 'wifi') {
+      this.wifiSheet()
     }
   }
 
-  build() {
+  @Builder
+  deleteConfirmOverlay() {
     Column() {
-      this.header()
-      this.segmentBar()
-      if (this.mode === 'books') {
-        this.chips()
-        this.body()
-      } else {
-        Column() {
-          FeedsView({
-            query: this.query,
-            onOpenArticle: (id: string): void => this.onOpenArticle(id),
-            onToast: (msg: string): void => this.onToast(msg)
-          })
+      Column({ space: 12 }) {
+        Text(this.pendingDeleteBook
+          ? `移除《${this.pendingDeleteBook.title}》？`
+          : `移除选中的 ${this.pendingBatchDeleteCount} 本书？`)
+          .fontSize(17)
+          .fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.text_primary'))
+          .width('100%')
+        Text(this.pendingDeleteBook
+          ? '会删除书架记录、划线与本机书籍副本；原文件（如果是从文件夹授权导入）不受影响。'
+          : '会从书架移除并清理应用内副本与笔记。')
+          .fontSize(13)
+          .lineHeight(20)
+          .fontColor($r('app.color.text_secondary'))
+          .width('100%')
+        Row({ space: 10 }) {
+          Button('取消')
+            .layoutWeight(1)
+            .height(40)
+            .fontSize(14)
+            .fontColor($r('app.color.text_primary'))
+            .backgroundColor($r('app.color.bg_primary'))
+            .border({ width: 0.8, color: $r('app.color.border_subtle') })
+            .borderRadius(10)
+            .onClick((): void => {
+              this.pendingDeleteBook = null;
+              this.pendingBatchDeleteCount = 0;
+            })
+          Button('移除')
+            .layoutWeight(1)
+            .height(40)
+            .fontSize(14)
+            .fontColor(Color.White)
+            .backgroundColor($r('app.color.danger_solid'))
+            .borderRadius(10)
+            .onClick((): void => {
+              this.executePendingDelete().catch((): void => {});
+            })
         }
         .width('100%')
-        .layoutWeight(1)
+        .padding({ top: 4 })
+      }
+      .width('86%')
+      .constraintSize({ maxWidth: 380 })
+      .padding(20)
+      .borderRadius(16)
+      .backgroundColor($r('app.color.bg_elevated'))
+      .border({ width: 0.8, color: $r('app.color.border_subtle') })
+      .shadow({ radius: 24, color: Colors.scrim20, offsetY: 6 })
+      .onClick((): void => {})
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor(Colors.scrim40)
+    .onClick((): void => {
+      this.pendingDeleteBook = null;
+      this.pendingBatchDeleteCount = 0;
+    })
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.Center }) {
+      Column() {
+        this.header()
+        this.segmentBar()
+        if (this.mode === 'books') {
+          this.chips()
+          this.body()
+          if (this.batchMode) {
+            this.batchBar()
+          }
+        } else {
+          Column() {
+            FeedsView({
+              query: this.query,
+              onOpenArticle: (id: string): void => this.onOpenArticle(id),
+              onToast: (msg: string): void => this.onToast(msg)
+            })
+          }
+          .width('100%')
+          .layoutWeight(1)
+        }
+      }
+      .width('100%')
+      .height('100%')
+      .backgroundColor($r('app.color.bg_primary'))
+
+      if (this.pendingDeleteBook || this.pendingBatchDeleteCount > 0) {
+        this.deleteConfirmOverlay()
       }
     }
     .width('100%')
     .height('100%')
-    .backgroundColor($r('app.color.bg_primary'))
     .bindSheet($$this.sheetOpen, this.panelBody(), {
-      height: this.panel === 'meta' ? 480 : 560,
+      height: this.panel === 'wifi' ? 320 : (this.panel === 'meta' ? 480 : 560),
       showClose: false,
       dragBar: true,
       backgroundColor: $r('app.color.bg_elevated'),
       onDisappear: (): void => {
+        if (this.panel === 'wifi') {
+          this.wifi.stop().catch((): void => {});
+        }
         this.groupBook = null;
         this.metaBook = null;
+        this.batchGrouping = false;
         this.panel = '';
       }
     })

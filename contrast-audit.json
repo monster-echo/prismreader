@@ -287,6 +287,27 @@
       "bg": "bg_elevated",
       "role": "ui",
       "theme": "dark"
+    },
+    {
+      "name": "危险实心按钮文字（浅）",
+      "fg": "#FFFFFF",
+      "bg": "danger_solid",
+      "role": "body",
+      "theme": "light"
+    },
+    {
+      "name": "危险实心按钮文字（深）",
+      "fg": "#FFFFFF",
+      "bg": "danger_solid",
+      "role": "body",
+      "theme": "dark"
+    },
+    {
+      "name": "白底书封角标文字",
+      "fg": "#FFFFFF",
+      "bg": "#E61A1D24",
+      "role": "body",
+      "theme": "light"
     }
   ],
   "scan_exclude": [

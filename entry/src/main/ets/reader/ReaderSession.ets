@@ -2,7 +2,7 @@ import { Colors } from '../common/Colors';
 import { image } from '@kit.ImageKit';
 import { text } from '@kit.ArkGraphics2D';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { ImageBlock, SectionContent, TocEntry, excerptAt } from '../book/Blocks';
+import { ImageBlock, InlineRun, SectionContent, TextBlock, TocEntry, excerptAt } from '../book/Blocks';
 import { AnnotationColor, AnnotationRecord, BookRecord, CustomFont, ReadingLocator, SearchHit } from '../book/Model';
 import { LaidBlockLike, PageItem, PageModel, locateProgress, overallProgress, pageForOffset, paginate } from '../book/Paginator';
 import { searchInText } from '../book/TextSearch';
@@ -42,6 +42,15 @@ export interface ViewportPx {
 export interface PageRef {
   chapter: number;
   page: number;
+}
+
+export interface LinkInspectResult {
+  kind: 'external' | 'footnote' | 'jump';
+  url: string;
+  chapter: number;
+  offset: number;
+  title: string;
+  body: string;
 }
 
 function errText(e: Object): string {
@@ -141,6 +150,7 @@ export class ReaderSession {
     // 排版参数里的墨色跟主题走：只换纸色不换墨色会出现「深色纸上写深棕字」
     this.typo.ink = theme.ink;
     this.typo.sub = theme.sub;
+    this.typo.accent = ReaderThemes.accent(theme);
   }
 
   /** 由阅读页根据设置换算出排版参数（px）。 */
@@ -667,6 +677,89 @@ export class ReaderSession {
     if (inner < first.y) return page.startOffset;
     if (inner > last.y + last.height) return page.endOffset;
     return page.startOffset;
+  }
+
+  /** 页内坐标命中插图；不在图片上返回 null。 */
+  imageAt(x: number, y: number, ref: PageRef): ImageBlock | null {
+    const layout = this.layouts.get(ref.chapter);
+    const pages = this.pagesOf(ref.chapter);
+    if (!layout || ref.page < 0 || ref.page >= pages.length) return null;
+    const inner = y - this.viewport.marginV;
+    return PageRenderer.imageAt(layout, pages[ref.page], x, inner, this.viewport.marginH);
+  }
+
+  imageFilePath(src: string): string {
+    const s = this.source;
+    return s && s.imagePath ? s.imagePath(src) : '';
+  }
+
+  /** 查出偏移命中的行内片段（例如超链接、上标注释）。 */
+  runAt(offset: number, chapter: number): InlineRun | null {
+    const layout = this.layouts.get(chapter);
+    if (!layout || offset < 0) return null;
+    for (let i = 0; i < layout.blocks.length; i++) {
+      const lb = layout.blocks[i];
+      if (lb.kind !== 'text' || offset < lb.blockStart || offset > lb.blockStart + lb.blockLength) continue;
+      const tb = lb.block as TextBlock;
+      const local = offset - lb.blockStart;
+      for (let k = 0; k < tb.runs.length; k++) {
+        const r = tb.runs[k];
+        if (local >= r.start && local <= r.end && r.link) {
+          return r;
+        }
+      }
+      return null;
+    }
+    return null;
+  }
+
+  /** 解析正文超链接目标：判断外链、脚注弹窗还是直接跳章。 */
+  async inspectLink(fromChapter: number, href: string, fromSup: boolean): Promise<LinkInspectResult | null> {
+    const src = this.source;
+    if (!src || !src.resolveLink) return null;
+    const resolved = src.resolveLink(fromChapter, href);
+    if (!resolved) return null;
+    if (resolved.externalUrl) {
+      return { kind: 'external', url: resolved.externalUrl, chapter: -1, offset: 0, title: '外部链接', body: resolved.externalUrl };
+    }
+    if (resolved.chapter < 0 || resolved.chapter >= src.sections.length) return null;
+    const layout = await this.ensureLayout(resolved.chapter);
+    let offset = 0;
+    if (resolved.fragment) {
+      const at = layout.anchors.get(resolved.fragment);
+      if (at !== undefined) offset = at;
+    }
+    let body = '';
+    for (let i = 0; i < layout.blocks.length; i++) {
+      const lb = layout.blocks[i];
+      if (lb.kind !== 'text') continue;
+      if (lb.blockStart + lb.blockLength < offset) continue;
+      const t = (lb.block as TextBlock).text.trim();
+      if (!t) continue;
+      body = body ? `${body}\n${t}` : t;
+      if (body.length >= 260) break;
+      // 注释通常是一段短文；如果目标块本身已包含完整一句话则不继续合并下一条注释
+      if (resolved.fragment && t.length >= 16) break;
+    }
+    if (body.length > 420) body = body.substring(0, 420) + '…';
+    const title = layout.section.title || `第 ${resolved.chapter + 1} 节`;
+    const fragLower = resolved.fragment.toLowerCase();
+    const titleLower = title.toLowerCase();
+    const looksFootnote = !!resolved.fragment && (
+      fromSup ||
+      /^(fn|footnote|note|endnote|zhu|ref|comment|bib|_ftn|n\d)/.test(fragLower) ||
+      titleLower.indexOf('注') >= 0 ||
+      titleLower.indexOf('note') >= 0 ||
+      resolved.chapter === fromChapter
+    );
+    return {
+      kind: looksFootnote && body.length > 0 ? 'footnote' : 'jump',
+      url: '',
+      chapter: resolved.chapter,
+      offset: offset,
+      title: looksFootnote ? '注释' : title,
+      body: body
+    };
   }
 
   /** 目录（已对应章节序号）。 */

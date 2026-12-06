@@ -1,14 +1,17 @@
 import { Colors } from '../common/Colors';
+import { pasteboard } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { KeyCode } from '@kit.InputKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { BookRecord } from '../book/Model';
+import { DictDefinition, normalizeLookupWord } from '../book/DictionaryCore';
+import { BookRecord, estimateRemainMinutes, formatRemainEta } from '../book/Model';
 import { ReaderLaunchParams, ReaderSettings, ReaderTheme } from '../common/Types';
 import { ThemeManager } from '../common/ThemeManager';
 import { AppStore } from '../services/AppStore';
 import { BookLoader, OpenedBook } from '../services/BookLoader';
 import { FontManager, FontOption } from '../services/FontManager';
+import { DictionaryService } from '../services/DictionaryService';
 import { VariantService } from '../services/VariantService';
 import { TtsController } from '../services/TtsController';
 import { ReaderContent } from '../reader/ReaderContent';
@@ -48,6 +51,14 @@ function log(msg: string, e?: Object): void {
   } else {
     hilog.info(0x0001, TAG, '%{public}s', msg);
   }
+}
+
+interface JumpBackAnchor {
+  isPdf: boolean;
+  chapter: number;
+  start: number;
+  page: number;
+  label: string;
 }
 
 /** 底栏的一个工具项。做成组件而不是 @Builder：图标和文字随设置变化时（如「夜间 / 日间」）要能刷新。 */
@@ -104,6 +115,15 @@ struct ReaderPage {
   @Local pendingQuery: string = '';
   @Local pdfTurnTick: number = 0;
   @Local pdfTurnDir: number = 1;
+  @Local jumpBack: JumpBackAnchor | null = null;
+  @Local autoReading: boolean = false;
+  @Local autoReadSec: number = 8;
+  @Local dictSvc: DictionaryService = DictionaryService.getInstance();
+  @Local lookupOpen: boolean = false;
+  @Local lookupWord: string = '';
+  @Local lookupLoading: boolean = false;
+  @Local lookupResult: DictDefinition | null = null;
+  private lookupSeq: number = 0;
   /** 页面实际内容区高度（vp）。2in1 的窗口标题栏让 windowHeightVp 比内容区大，底栏会跑出屏幕。 */
   @Local viewH: number = 0;
 
@@ -113,6 +133,7 @@ struct ReaderPage {
   private located: boolean = false;
   private tickTimer: number = -1;
   private toastTimer: number = -1;
+  private jumpBackTimer: number = -1;
   private lastSavedKey: string = '';
   /** 从笔记 / 搜索进入时要落到的位置；-1 表示沿用上次阅读位置 */
   private startChapter: number = -1;
@@ -201,6 +222,11 @@ struct ReaderPage {
 
   aboutToDisappear(): void {
     this.stopTick();
+    if (this.jumpBackTimer >= 0) {
+      clearTimeout(this.jumpBackTimer);
+      this.jumpBackTimer = -1;
+    }
+    this.autoReading = false;
     this.saveProgress(true);
     if (this.articleId) FeedStore.getInstance().flushProgress().catch((): void => {});
     this.leaveImmersive();
@@ -233,10 +259,85 @@ struct ReaderPage {
     }
   }
 
-  /** 平板 / 2in1 的方向键、空格、PageUp/Down 与音量键翻页。 */
+  private adjustZoomOrFont(dir: number): void {
+    if (this.isPdf()) {
+      this.pdfZoomDir = dir;
+      this.pdfZoomTick++;
+      return;
+    }
+    const cur = this.store.settings.fontSizeVp;
+    const next = dir === 0 ? 18 : Math.min(34, Math.max(12, cur + (dir > 0 ? 2 : -2)));
+    if (next === cur) return;
+    this.store.settings.fontSizeVp = next;
+    this.store.settingsChanged();
+    this.applyTypography();
+    this.session.refresh().catch((): void => {});
+    this.showToast(`字号 ${next}vp`);
+  }
+
+  /** 平板 / 2in1 键盘快捷键：Esc、Ctrl+F / / 搜索、Ctrl +/-/0 缩放或字号、B 书签、T 目录与方向键翻页。 */
   private handleKey(event: KeyEvent): void {
-    if (event.type !== KeyType.Down || this.status !== 'ready' || this.sheetOpen) return;
+    if (event.type !== KeyType.Down || this.status !== 'ready') return;
+    if (event.keyCode === KeyCode.KEYCODE_ESCAPE) {
+      event.stopPropagation();
+      if (this.lookupOpen) {
+        this.lookupOpen = false;
+      } else if (this.sheetOpen) {
+        this.closeSheet();
+      } else if (this.autoReading) {
+        this.autoReading = false;
+      } else if (this.barsVisible) {
+        this.barsVisible = false;
+      } else if (this.pendingQuery || this.pdfQuery || this.session.searchHits.length > 0) {
+        this.pendingQuery = '';
+        this.pdfQuery = '';
+        this.session.searchHits = [];
+        this.session.searchDone = false;
+      }
+      return;
+    }
+    if (this.sheetOpen || this.lookupOpen) return;
+    let ctrl = false;
+    try {
+      ctrl = !!(event.getModifierKeyState && event.getModifierKeyState(['Ctrl']));
+    } catch (_e) {
+      ctrl = false;
+    }
+    if (ctrl) {
+      switch (event.keyCode) {
+        case KeyCode.KEYCODE_F:
+          event.stopPropagation();
+          this.openSheet(this.isPdf() ? 'pdfSearch' : 'search');
+          return;
+        case KeyCode.KEYCODE_EQUALS:
+          event.stopPropagation();
+          this.adjustZoomOrFont(1);
+          return;
+        case KeyCode.KEYCODE_MINUS:
+          event.stopPropagation();
+          this.adjustZoomOrFont(-1);
+          return;
+        case KeyCode.KEYCODE_0:
+          event.stopPropagation();
+          this.adjustZoomOrFont(0);
+          return;
+        default:
+          break;
+      }
+    }
     switch (event.keyCode) {
+      case KeyCode.KEYCODE_SLASH:
+        event.stopPropagation();
+        this.openSheet(this.isPdf() ? 'pdfSearch' : 'search');
+        break;
+      case KeyCode.KEYCODE_B:
+        event.stopPropagation();
+        this.toggleBookmark();
+        break;
+      case KeyCode.KEYCODE_T:
+        event.stopPropagation();
+        this.openSheet(this.isPdf() ? 'outline' : 'toc');
+        break;
       case KeyCode.KEYCODE_DPAD_LEFT:
       case KeyCode.KEYCODE_DPAD_UP:
       case KeyCode.KEYCODE_PAGE_UP:
@@ -350,7 +451,8 @@ struct ReaderPage {
       justify: s.align === 'justify',
       fontFamily: '',
       ink: this.theme.ink,
-      sub: this.theme.sub
+      sub: this.theme.sub,
+      accent: ReaderThemes.accent(this.theme)
     }, s.fontFamily, s.customFonts);
   }
 
@@ -440,6 +542,9 @@ struct ReaderPage {
       this.session.replaceSource(src).catch((e: Error): void => log('replaceSource failed', e));
     });
     if (opened.pdf) {
+      const initPage = this.startChapter >= 0 ? this.startChapter : Math.max(0, book.locator.page);
+      this.pdfPage = initPage;
+      this.pdfJump = initPage;
       this.opened = opened;
       this.status = 'ready';
       this.applyThemeToWindow();
@@ -579,8 +684,92 @@ struct ReaderPage {
     this.sheet = '';
   }
 
+  private recordJumpBack(): void {
+    if (this.status !== 'ready') return;
+    if (this.isPdf()) {
+      const p = this.pdfPage;
+      this.jumpBack = { isPdf: true, chapter: 0, start: 0, page: p, label: `返回 · 第 ${p + 1} 页` };
+    } else {
+      const loc = this.session.currentLocator();
+      const ch = loc.chapter;
+      const lbl = this.session.chapterCount > 1 ? `返回 · 第 ${ch + 1} 章` : '返回原位置';
+      this.jumpBack = { isPdf: false, chapter: ch, start: loc.start, page: 0, label: lbl };
+    }
+    if (this.jumpBackTimer >= 0) clearTimeout(this.jumpBackTimer);
+    this.jumpBackTimer = setTimeout((): void => {
+      this.jumpBack = null;
+      this.jumpBackTimer = -1;
+    }, 12000);
+  }
+
+  private restoreJumpBack(): void {
+    const j = this.jumpBack;
+    if (!j) return;
+    this.jumpBack = null;
+    if (this.jumpBackTimer >= 0) {
+      clearTimeout(this.jumpBackTimer);
+      this.jumpBackTimer = -1;
+    }
+    if (j.isPdf) {
+      this.pdfJump = j.page;
+    } else {
+      this.session.goTo(j.chapter, j.start).catch((): void => {});
+    }
+  }
+
+  private etaLabel(): string {
+    if (!this.book) return '';
+    if (this.isPdf()) {
+      const pagesLeft = Math.max(0, this.pdfPages() - 1 - this.pdfPage);
+      const progress = this.pdfPage / Math.max(1, this.pdfPages());
+      return formatRemainEta(estimateRemainMinutes(progress, this.book.totalReadMs, pagesLeft * 1.5));
+    }
+    const progress = this.session.progress;
+    const totalBytes = this.book.fileSize > 0 ? this.book.fileSize : 120000;
+    const fallbackMin = ((1 - progress) * totalBytes) / 1400;
+    return formatRemainEta(estimateRemainMinutes(progress, this.book.totalReadMs, fallbackMin));
+  }
+
+  private isCurrentBookmarked(): boolean {
+    if (!this.book) return false;
+    if (this.isPdf()) {
+      const list = this.store.annotationsFor(this.book.id);
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].type === 'bookmark' && list[i].chapter === this.pdfPage) return true;
+      }
+      return false;
+    }
+    return this.session.isBookmarked({ chapter: this.session.chapterIndex, page: this.session.pageIndex });
+  }
+
   private async toggleBookmark(): Promise<void> {
-    if (!this.opened || !this.opened.text) return;
+    if (!this.opened || !this.book) return;
+    if (this.opened.pdf) {
+      const list = this.store.annotationsFor(this.book.id);
+      for (let i = 0; i < list.length; i++) {
+        const a = list[i];
+        if (a.type === 'bookmark' && a.chapter === this.pdfPage) {
+          await this.store.removeAnnotation(a.id);
+          this.showToast('已去掉书签');
+          return;
+        }
+      }
+      await this.store.addAnnotation({
+        id: `${this.book.id}_pdf_bm_${this.pdfPage}_${Date.now()}`,
+        bookId: this.book.id,
+        type: 'bookmark',
+        chapter: this.pdfPage,
+        start: 0,
+        end: 0,
+        quoteText: `第 ${this.pdfPage + 1} 页`,
+        noteText: '',
+        color: 'yellow',
+        createdAt: Date.now()
+      });
+      this.showToast('已加书签');
+      return;
+    }
+    if (!this.opened.text) return;
     const on = await this.session.toggleBookmark({ chapter: this.session.chapterIndex, page: this.session.pageIndex });
     this.showToast(on ? '已加书签' : '已去掉书签');
   }
@@ -603,6 +792,70 @@ struct ReaderPage {
       action: 'ohos.want.action.viewData',
       uri: this.articleLink
     }).catch((): void => this.showToast('没有可打开原文的浏览器'));
+  }
+
+  private openLookup(rawWord: string): void {
+    const clean = (rawWord || '').trim();
+    if (!clean) return;
+    const norm = normalizeLookupWord(clean) || clean;
+    this.lookupWord = norm;
+    this.lookupLoading = true;
+    this.lookupResult = null;
+    this.lookupOpen = true;
+    const seq = ++this.lookupSeq;
+    this.dictSvc.lookup(this.ctx(), this.store.database, clean).then((res: DictDefinition): void => {
+      if (seq !== this.lookupSeq) return;
+      this.lookupResult = res;
+      this.lookupLoading = false;
+    }).catch((): void => {
+      if (seq !== this.lookupSeq) return;
+      this.lookupResult = { word: norm, lemma: norm, phonetic: '', meaning: '', source: 'miss' };
+      this.lookupLoading = false;
+    });
+  }
+
+  private openWebDict(): void {
+    const ctx = this.ctx();
+    const q = this.lookupResult && this.lookupResult.word ? this.lookupResult.word : this.lookupWord;
+    if (!ctx || !q) return;
+    const url = `https://cn.bing.com/dict/search?q=${encodeURIComponent(q)}`;
+    ctx.startAbility({
+      action: 'ohos.want.action.viewData',
+      uri: url
+    }).catch((): void => this.showToast('没有可打开词典网页的浏览器'));
+  }
+
+  private copyLookupWord(): void {
+    const res = this.lookupResult;
+    const text = res && res.meaning
+      ? `${res.word}${res.phonetic ? ' ' + res.phonetic : ''}\n${res.meaning}`
+      : this.lookupWord;
+    if (!text) return;
+    try {
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+      pasteboard.getSystemPasteboard().setData(data).then((): void => {
+        this.showToast('已复制释义');
+      }).catch((): void => {});
+    } catch (_e) {
+      // ignore
+    }
+  }
+
+  private async toggleVocabSave(): Promise<void> {
+    const res = this.lookupResult;
+    const word = (res && res.word ? res.word : this.lookupWord).trim();
+    if (!word) return;
+    const added = await this.dictSvc.toggleSave(this.store.database, {
+      id: `v_${Date.now()}_${word}`,
+      word: word,
+      phonetic: res ? res.phonetic : '',
+      meaning: res && res.meaning ? res.meaning : '（待补充释义）',
+      bookId: this.book ? this.book.id : '',
+      bookTitle: this.book ? this.book.title : '',
+      context: '',
+      createdAt: Date.now()
+    });
+    this.showToast(added ? '已加入生词本' : '已移出生词本');
   }
 
   private exit(): void {
@@ -689,8 +942,8 @@ struct ReaderPage {
           .onClick((): void => this.openOriginal())
           .accessibilityText('在浏览器打开原文')
       }
-      if (this.opened && this.opened.text) {
-        SymbolGlyph(this.session.isBookmarked({ chapter: this.session.chapterIndex, page: this.session.pageIndex })
+      if (!this.articleId) {
+        SymbolGlyph(this.isCurrentBookmarked()
           ? $r('sys.symbol.bookmark_fill') : $r('sys.symbol.bookmark'))
           .fontSize(22)
           .fontColor([this.theme.ink])
@@ -699,6 +952,14 @@ struct ReaderPage {
             this.toggleBookmark();
           })
           .accessibilityText('书签')
+      }
+      if (this.isPdf()) {
+        SymbolGlyph($r('sys.symbol.doc_plaintext'))
+          .fontSize(21)
+          .fontColor([this.theme.ink])
+          .padding(11)
+          .onClick(() => this.openSheet('marks'))
+          .accessibilityText('PDF 笔记与书签')
       }
       SymbolGlyph($r('sys.symbol.magnifyingglass'))
         .fontSize(22)
@@ -852,11 +1113,133 @@ struct ReaderPage {
   }
 
   @Builder
+  lookupModal() {
+    Column() {
+      Column({ space: 10 }) {
+        Row({ space: 8 }) {
+          Column({ space: 2 }) {
+            Text(this.lookupResult && this.lookupResult.word ? this.lookupResult.word : this.lookupWord)
+              .fontSize(20)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.theme.ink)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            if (this.lookupResult && (this.lookupResult.phonetic || (this.lookupResult.lemma && this.lookupResult.lemma !== this.lookupResult.word))) {
+              Text(`${this.lookupResult.phonetic ? this.lookupResult.phonetic + ' ' : ''}${this.lookupResult.lemma && this.lookupResult.lemma !== this.lookupResult.word ? '原型：' + this.lookupResult.lemma : ''}`.trim())
+                .fontSize(12)
+                .fontColor(this.theme.sub)
+            }
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+
+          Text('关闭')
+            .fontSize(13)
+            .fontColor(this.theme.sub)
+            .padding({ left: 8, right: 4, top: 6, bottom: 6 })
+            .onClick((): void => {
+              this.lookupOpen = false;
+            })
+        }
+        .width('100%')
+
+        Divider().strokeWidth(0.6).color(this.theme.line)
+
+        if (this.lookupLoading) {
+          Row({ space: 8 }) {
+            LoadingProgress().width(18).height(18).color(this.theme.sub)
+            Text('正在查词…').fontSize(13).fontColor(this.theme.sub)
+          }
+          .padding({ top: 12, bottom: 12 })
+        } else if (this.lookupResult && this.lookupResult.meaning) {
+          Text(this.lookupResult.meaning)
+            .fontSize(14)
+            .lineHeight(22)
+            .fontColor(this.theme.ink)
+            .width('100%')
+          Text(this.lookupResult.source === 'offline' ? '离线词库释义' : (this.lookupResult.source === 'cache' ? '本地缓存释义' : '在线词典释义'))
+            .fontSize(11)
+            .fontColor(this.theme.sub)
+            .width('100%')
+        } else {
+          Text('本地与在线基础词库未收录该词条，可打开网页词典查看详尽释义，或直接收进生词本。')
+            .fontSize(13)
+            .lineHeight(20)
+            .fontColor(this.theme.sub)
+            .width('100%')
+        }
+
+        Row({ space: 8 }) {
+          Button(this.dictSvc.isSaved(this.lookupWord) ? '已在生词本' : '加入生词本')
+            .height(38)
+            .layoutWeight(1)
+            .fontSize(13)
+            .fontColor(this.dictSvc.isSaved(this.lookupWord) ? this.theme.ink : Color.White)
+            .backgroundColor(this.dictSvc.isSaved(this.lookupWord) ? this.theme.line : ReaderThemes.accent(this.theme))
+            .borderRadius(9)
+            .onClick((): void => {
+              this.toggleVocabSave().catch((): void => {});
+            })
+          Button('网页释义')
+            .height(38)
+            .fontSize(13)
+            .fontColor(this.theme.ink)
+            .backgroundColor(this.theme.paper)
+            .border({ width: 0.8, color: this.theme.line })
+            .borderRadius(9)
+            .onClick((): void => this.openWebDict())
+          Button('复制')
+            .height(38)
+            .fontSize(13)
+            .fontColor(this.theme.ink)
+            .backgroundColor(this.theme.paper)
+            .border({ width: 0.8, color: this.theme.line })
+            .borderRadius(9)
+            .onClick((): void => this.copyLookupWord())
+        }
+        .width('100%')
+        .padding({ top: 4 })
+      }
+      .width('88%')
+      .constraintSize({ maxWidth: 460 })
+      .padding(18)
+      .borderRadius(16)
+      .backgroundColor(this.theme.bar)
+      .border({ width: 0.8, color: this.theme.line })
+      .shadow({ radius: 22, color: Colors.scrim20, offsetY: 6 })
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor(Colors.scrim40)
+    .zIndex(28)
+    .onClick((): void => {
+      this.lookupOpen = false;
+    })
+  }
+
+  @Builder
   sheetBody() {
     if (this.sheet === 'toc' && this.opened && this.opened.text) {
-      TocSheet({ session: this.session, theme: this.theme, onClose: () => this.closeSheet() })
+      TocSheet({
+        session: this.session, theme: this.theme,
+        onBeforeJump: (): void => this.recordJumpBack(),
+        onClose: () => this.closeSheet()
+      })
     } else if (this.sheet === 'progress' && this.opened && this.opened.text) {
-      ProgressSheet({ session: this.session, theme: this.theme, onClose: () => this.closeSheet() })
+      ProgressSheet({
+        session: this.session, theme: this.theme, etaLabel: this.etaLabel(),
+        autoReading: this.autoReading, autoReadSec: this.autoReadSec,
+        onBeforeJump: (): void => this.recordJumpBack(),
+        onToggleAutoRead: (): void => {
+          this.autoReading = !this.autoReading;
+          if (this.autoReading) this.barsVisible = false;
+        },
+        onAutoReadSec: (sec: number): void => {
+          this.autoReadSec = sec;
+        },
+        onClose: () => this.closeSheet()
+      })
     } else if (this.sheet === 'type' && this.opened && this.opened.text) {
       TypographySheet({
         session: this.session, theme: this.theme, settings: this.store.settings, fontOptions: this.fontOptions,
@@ -879,21 +1262,35 @@ struct ReaderPage {
         onClose: () => this.closeSheet()
       })
     } else if (this.sheet === 'search') {
-      SearchSheet({ session: this.session, theme: this.theme, initial: this.pendingQuery, onClose: () => this.closeSheet() })
+      SearchSheet({
+        session: this.session, theme: this.theme, initial: this.pendingQuery,
+        onBeforeJump: (): void => this.recordJumpBack(),
+        onClose: () => this.closeSheet()
+      })
     } else if (this.sheet === 'tts') {
       TtsPanel({ tts: this.tts, theme: this.theme, onClose: () => this.closeSheet() })
-    } else if (this.sheet === 'marks' && this.opened && this.opened.text) {
-      MarksSheet({ session: this.session, theme: this.theme, bookId: this.book ? this.book.id : '', onClose: () => this.closeSheet() })
+    } else if (this.sheet === 'marks' && this.opened) {
+      MarksSheet({
+        session: this.session, theme: this.theme, bookId: this.book ? this.book.id : '',
+        isPdf: this.isPdf(),
+        onBeforeJump: (): void => this.recordJumpBack(),
+        onJumpPdf: (p: number): void => {
+          this.pdfJump = p;
+        },
+        onClose: () => this.closeSheet()
+      })
     } else if (this.sheet === 'outline' || this.sheet === 'pdfProgress' || this.sheet === 'pdfSearch') {
       if (this.opened && this.opened.pdf) {
         PdfSheets({
           pdf: this.opened.pdf, theme: this.theme, kind: this.sheet, page: this.pdfPage,
           fitWidth: this.store.settings.pdfFitWidth,
           onJump: (p: number): void => {
+            this.recordJumpBack();
             this.pdfJump = p;
             this.closeSheet();
           },
           onSearch: (q: string): void => {
+            this.recordJumpBack();
             this.pdfQuery = q;
             this.closeSheet();
           },
@@ -909,6 +1306,8 @@ struct ReaderPage {
   @Local pdfPage: number = 0;
   @Local pdfJump: number = -1;
   @Local pdfQuery: string = '';
+  @Local pdfZoomTick: number = 0;
+  @Local pdfZoomDir: number = 1;
 
   private bottomY(): number {
     const h = this.viewH > 0 ? this.viewH : this.store.windowHeightVp;
@@ -941,12 +1340,14 @@ struct ReaderPage {
       if (this.opened) {
         if (this.opened.pdf) {
           PdfContent({
-            pdf: this.opened.pdf, theme: this.theme, topPadVp: this.store.statusBarVp + PAGE_TOP_VP,
+            pdf: this.opened.pdf, theme: this.theme, bookId: this.book ? this.book.id : '',
+            topPadVp: this.store.statusBarVp + PAGE_TOP_VP,
             bottomPadVp: this.store.navBarVp + FOOTER_VP, barsVisible: this.barsVisible,
             night: this.store.settings.pdfNight, crop: this.store.settings.pdfCrop && this.store.isPro,
             horizontal: this.store.settings.pdfDirection === 'horizontal',
             fitWidth: this.store.settings.pdfFitWidth,
             jumpTo: this.pdfJump, query: this.pdfQuery, turnTick: this.pdfTurnTick, turnDir: this.pdfTurnDir,
+            zoomTick: this.pdfZoomTick, zoomDir: this.pdfZoomDir,
             onToggleBars: (): void => this.toggleBars(),
             onPage: (p: number): void => {
               this.pdfPage = p;
@@ -955,7 +1356,8 @@ struct ReaderPage {
                   `第 ${p + 1} 页`, p / Math.max(1, this.pdfPages()), 0);
               }
             },
-            onToast: (m: string): void => this.showToast(m)
+            onToast: (m: string): void => this.showToast(m),
+            onLookupWord: (w: string): void => this.openLookup(w)
           })
         } else if (this.opened.text) {
           ReaderContent({
@@ -966,6 +1368,13 @@ struct ReaderPage {
               : this.store.navBarVp,
             onToggleBars: (): void => this.toggleBars(),
             onViewport: (first: boolean): void => this.onViewport(first),
+            onBeforeJump: (): void => this.recordJumpBack(),
+            onLookupWord: (w: string): void => this.openLookup(w),
+            autoReading: this.autoReading,
+            autoReadSec: this.autoReadSec,
+            onStopAuto: (): void => {
+              this.autoReading = false;
+            },
             onSearch: (q: string): void => {
               this.pendingQuery = q;
               this.sheet = 'search';
@@ -1097,6 +1506,59 @@ struct ReaderPage {
         .clip(true)
         .zIndex(21)
         .transition(TransitionEffect.move(TransitionEdge.BOTTOM).animation({ duration: 200, curve: Curve.EaseOut }))
+      }
+
+      if (this.jumpBack && !this.barsVisible && !this.sheetOpen && this.status === 'ready') {
+        Row({ space: 8 }) {
+          SymbolGlyph($r('sys.symbol.chevron_left'))
+            .fontSize(14)
+            .fontColor([ReaderThemes.accent(this.theme)])
+          Text(this.jumpBack.label)
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.theme.ink)
+            .onClick((): void => this.restoreJumpBack())
+          Text('×')
+            .fontSize(14)
+            .fontColor(this.theme.sub)
+            .padding({ left: 4, right: 2 })
+            .onClick((): void => {
+              this.jumpBack = null;
+            })
+        }
+        .padding({ left: 12, right: 10, top: 7, bottom: 7 })
+        .borderRadius(18)
+        .backgroundColor(this.theme.bar)
+        .border({ width: 0.8, color: this.theme.line })
+        .shadow({ radius: 10, color: Colors.scrim20, offsetY: 2 })
+        .position({ x: 16, y: this.bottomY() - 62 })
+        .zIndex(15)
+      }
+
+      if (this.lookupOpen) {
+        this.lookupModal()
+      }
+
+      if (this.autoReading && !this.barsVisible && !this.sheetOpen && this.status === 'ready') {
+        Row({ space: 8 }) {
+          Text(this.store.settings.pageMode === 'scroll' ? '自动滚动中' : `自动翻页 · ${this.autoReadSec}s`)
+            .fontSize(12)
+            .fontColor(this.theme.ink)
+          Text('停止')
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(ReaderThemes.accent(this.theme))
+            .onClick((): void => {
+              this.autoReading = false;
+            })
+        }
+        .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+        .borderRadius(16)
+        .backgroundColor(this.theme.bar)
+        .border({ width: 0.8, color: this.theme.line })
+        .shadow({ radius: 10, color: Colors.scrim20, offsetY: 2 })
+        .position({ x: Math.max(16, this.store.windowWidthVp - 170), y: this.bottomY() - 62 })
+        .zIndex(15)
       }
 
       if (this.toast) {

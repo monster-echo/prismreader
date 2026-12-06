@@ -13,7 +13,8 @@ export interface NotesExportResult {
 export class NotesExportService {
   static markdownOf(book: BookRecord, annotations: AnnotationRecord[]): string {
     const info: ExportBookInfo = { id: book.id, title: book.title, author: book.author };
-    return bookNotesToMarkdown(info, annotations, (chapter: number): string => `第 ${chapter + 1} 章`);
+    return bookNotesToMarkdown(info, annotations,
+      (chapter: number): string => book.format === 'pdf' ? `第 ${chapter + 1} 页` : `第 ${chapter + 1} 章`);
   }
 
   static fileNameOf(book: BookRecord): string {

@@ -1,4 +1,4 @@
-import { drawing, text } from '@kit.ArkGraphics2D';
+import { common2D, drawing, text } from '@kit.ArkGraphics2D';
 import { Block, BlockStyle, GapBlock, ImageBlock, InlineRun, SectionContent, TextBlock, flattenBlocks } from '../book/Blocks';
 import { LaidLine } from '../book/Paginator';
 import { ReaderThemes } from './ReaderThemes';
@@ -17,6 +17,7 @@ export interface Typography {
   fontFamily: string;
   ink: string;
   sub: string;
+  accent?: string;
 }
 
 /** 排好版的一个块。lines 每行一条；图片 / 分隔线 / 留白没有行。 */
@@ -102,9 +103,9 @@ export class Typesetter {
     return ts;
   }
 
-  private runStyle(base: text.TextStyle, run: InlineRun | null): text.TextStyle {
+  private runStyle(base: text.TextStyle, run: InlineRun | null, linkColor?: common2D.Color): text.TextStyle {
     const ts: text.TextStyle = {
-      color: base.color,
+      color: run && run.link && linkColor ? linkColor : base.color,
       fontSize: base.fontSize,
       heightOnly: true,
       heightScale: base.heightScale,
@@ -117,9 +118,9 @@ export class Typesetter {
     if (run) {
       if (run.bold) ts.fontWeight = text.FontWeight.W700;
       if (run.italic) ts.fontStyle = text.FontStyle.ITALIC;
-      if (run.underline || run.strike) {
+      if (run.underline || run.strike || (run.link && run.script === 'none')) {
         const deco: text.Decoration = {
-          textDecoration: run.underline ? text.TextDecorationType.UNDERLINE : text.TextDecorationType.LINE_THROUGH
+          textDecoration: run.strike ? text.TextDecorationType.LINE_THROUGH : text.TextDecorationType.UNDERLINE
         };
         ts.decoration = deco;
       }
@@ -132,6 +133,7 @@ export class Typesetter {
   private buildParagraph(block: TextBlock, typo: Typography, innerWidth: number): text.Paragraph {
     const fontPx = typo.fontPx * block.style.sizeScale;
     const base = this.baseStyle(block.style, typo, fontPx);
+    const linkColor = typo.accent ? ReaderThemes.toColor(typo.accent) : undefined;
     const ps: text.ParagraphStyle = {
       textStyle: base,
       align: alignOf(block.style, typo),
@@ -151,7 +153,7 @@ export class Typesetter {
         const start = Math.max(0, Math.min(textContent.length, run.start));
         const end = Math.max(start, Math.min(textContent.length, run.end));
         if (end <= start) continue;
-        builder.pushStyle(this.runStyle(base, run));
+        builder.pushStyle(this.runStyle(base, run, linkColor));
         builder.addText(textContent.substring(start, end));
         builder.popStyle();
       }

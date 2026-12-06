@@ -336,3 +336,33 @@ export function flattenToc(entries: TocEntry[]): TocEntry[] {
 export function isReadableSpineItem(item: SpineItem): boolean {
   return XHTML_TYPES[item.mediaType] || /\.x?html?$/i.test(item.href);
 }
+
+export interface ParsedLinkHref {
+  /** 相对书籍根目录的文件路径（为空表示当前章节内锚点） */
+  path: string;
+  /** 不带 # 的锚点 id（为空表示跳到目标文件开头） */
+  fragment: string;
+  external: boolean;
+  url: string;
+}
+
+/** 解析正文 `<a href="...">`：区分外链（http/https/mailto）与书籍内部相对路径 + #锚点。 */
+export function parseLinkHref(baseDir: string, rawHref: string): ParsedLinkHref {
+  const raw = (rawHref || '').trim();
+  if (!raw) {
+    return { path: '', fragment: '', external: false, url: '' };
+  }
+  if (/^(https?:|mailto:|tel:)/i.test(raw)) {
+    return { path: '', fragment: '', external: true, url: raw };
+  }
+  const hash = raw.indexOf('#');
+  const filePart = hash >= 0 ? raw.substring(0, hash) : raw;
+  let frag = hash >= 0 ? raw.substring(hash + 1) : '';
+  try {
+    if (frag) frag = decodeURIComponent(frag);
+  } catch (_e) {
+    // 保留原始片段名
+  }
+  const path = filePart ? resolveHref(baseDir, filePart) : '';
+  return { path: path, fragment: frag, external: false, url: '' };
+}

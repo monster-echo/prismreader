@@ -1,9 +1,12 @@
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { BookRecord } from '../book/Model';
+import { BookFormat, BookRecord } from '../book/Model';
 import { TextBookSource } from '../book/BookSource';
+import { CbzBook } from '../book/CbzBook';
 import { EpubBook } from '../book/EpubBook';
+import { MarkdownBook } from '../book/MarkdownBook';
+import { MobiBook } from '../book/MobiBook';
 import { PdfBook } from '../book/PdfBook';
 import { TxtBook, TxtIndexResult } from '../book/TxtBook';
 import { BookFiles } from './BookImporter';
@@ -104,6 +107,48 @@ export class BookLoader {
         result.text = bookSource;
         return result;
       }
+      if (book.format === 'md') {
+        const mdPath = await BookLoader.resolveSource(ctx, book, 'md');
+        if (!mdPath) {
+          result.error = 'Markdown 文件已不可用，请重新导入';
+          return result;
+        }
+        const mdBook = MarkdownBook.open(mdPath, book.title);
+        if (!mdBook) {
+          result.error = '无法解析这本 Markdown 文档';
+          return result;
+        }
+        result.text = mdBook;
+        return result;
+      }
+      if (book.format === 'cbz') {
+        const cbzPath = await BookLoader.resolveSource(ctx, book, 'cbz');
+        if (!cbzPath) {
+          result.error = '漫画文件已不可用，请重新导入';
+          return result;
+        }
+        const cbzBook = await CbzBook.open(cbzPath, BookFiles.cbzWorkDir(ctx, book.id), book.title);
+        if (!cbzBook) {
+          result.error = '无法打开这本 CBZ 漫画包（未找到图片）';
+          return result;
+        }
+        result.text = cbzBook;
+        return result;
+      }
+      if (book.format === 'mobi') {
+        const mobiPath = await BookLoader.resolveSource(ctx, book, 'mobi');
+        if (!mobiPath) {
+          result.error = 'MOBI 文件已不可用，请重新导入';
+          return result;
+        }
+        const openedMobi = MobiBook.open(mobiPath, BookFiles.mobiWorkDir(ctx, book.id), book.title);
+        if (!openedMobi.book) {
+          result.error = openedMobi.error || '无法打开这本 MOBI 电子书';
+          return result;
+        }
+        result.text = openedMobi.book;
+        return result;
+      }
       const pdfPath = await BookLoader.resolveSource(ctx, book, 'pdf');
       if (!pdfPath) {
         result.error = '书籍文件已不可用，请重新导入或在书库里重新授权文件夹';
@@ -126,7 +171,7 @@ export class BookLoader {
   }
 
   /** 可读的源文件：沙盒副本 → 文件夹书的缓存副本（从 URI 现复制）。拿不到返回空串。 */
-  static async resolveSource(ctx: common.Context, book: BookRecord, format: 'epub' | 'pdf'): Promise<string> {
+  static async resolveSource(ctx: common.Context, book: BookRecord, format: BookFormat): Promise<string> {
     if (exists(book.localPath)) return book.localPath;
     if (!book.uri) return '';
     const cached = BookFiles.cachePathFor(ctx, book.id, format);

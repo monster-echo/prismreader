@@ -116,6 +116,7 @@ export struct ThemeSlider {
 export struct TocSheet {
   @Param @Require session: ReaderSession;
   @Param @Require theme: ReaderTheme;
+  @Param onBeforeJump: () => void = () => {};
   @Param onClose: () => void = () => {};
 
   build() {
@@ -143,6 +144,7 @@ export struct TocSheet {
             .padding({ left: 12 + e.level * 16, right: 20, top: 11, bottom: 11 })
             .onClick(() => {
               if (e.chapter < 0) return;
+              this.onBeforeJump();
               this.session.goToAnchor(e.chapter, e.fragment);
               this.onClose();
             })
@@ -165,6 +167,12 @@ export struct TocSheet {
 export struct ProgressSheet {
   @Param @Require session: ReaderSession;
   @Param @Require theme: ReaderTheme;
+  @Param etaLabel: string = '';
+  @Param autoReading: boolean = false;
+  @Param autoReadSec: number = 8;
+  @Param onBeforeJump: () => void = () => {};
+  @Param onToggleAutoRead: () => void = () => {};
+  @Param onAutoReadSec: (sec: number) => void = () => {};
   @Param onClose: () => void = () => {};
 
   build() {
@@ -178,6 +186,13 @@ export struct ProgressSheet {
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .padding({ top: 10 })
+      if (this.etaLabel) {
+        Text(this.etaLabel)
+          .fontSize(12)
+          .fontColor(this.theme.sub)
+          .width('100%')
+          .padding({ top: 2, bottom: 2 })
+      }
       SheetLabel({ theme: this.theme, text: '本章', value: `${this.session.pageIndex + 1} / ${this.session.pageCount} 页` })
       ThemeSlider({
         theme: this.theme, value: this.session.pageIndex, min: 0, max: Math.max(1, this.session.pageCount - 1), step: 1,
@@ -201,6 +216,7 @@ export struct ProgressSheet {
           .backgroundColor(this.theme.paper)
           .borderRadius(10)
           .onClick(() => {
+            this.onBeforeJump();
             this.session.goTo(Math.max(0, this.session.chapterIndex - 1), 0);
           })
         Button('下一章')
@@ -211,11 +227,52 @@ export struct ProgressSheet {
           .backgroundColor(this.theme.paper)
           .borderRadius(10)
           .onClick(() => {
+            this.onBeforeJump();
             this.session.goTo(this.session.chapterIndex + 1, 0);
           })
       }
       .width('100%')
-      .padding({ top: 12, bottom: 28 })
+      .padding({ top: 10 })
+
+      Row({ space: 10 }) {
+        Text('自动阅读')
+          .fontSize(13)
+          .fontColor(this.theme.sub)
+        if (this.autoReading) {
+          Text(`${this.autoReadSec} 秒`)
+            .fontSize(12)
+            .fontColor(this.theme.ink)
+            .fontFeature('"tnum" on')
+        }
+        Blank()
+        if (this.autoReading) {
+          Text('－')
+            .fontSize(15)
+            .fontColor(this.theme.ink)
+            .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+            .backgroundColor(this.theme.paper)
+            .borderRadius(6)
+            .onClick((): void => this.onAutoReadSec(Math.max(3, this.autoReadSec - 2)))
+          Text('＋')
+            .fontSize(15)
+            .fontColor(this.theme.ink)
+            .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+            .backgroundColor(this.theme.paper)
+            .borderRadius(6)
+            .onClick((): void => this.onAutoReadSec(Math.min(30, this.autoReadSec + 2)))
+        }
+        Chip({
+          theme: this.theme,
+          label: this.autoReading ? '停止' : '开启',
+          selected: this.autoReading,
+          onTap: (): void => {
+            this.onToggleAutoRead();
+            if (!this.autoReading) this.onClose();
+          }
+        })
+      }
+      .width('100%')
+      .padding({ top: 12, bottom: 20 })
     }
     .width('100%')
     .padding({ left: 20, right: 20 })
@@ -227,6 +284,7 @@ export struct ProgressSheet {
 
   private flushPending(): void {
     if (this.pending >= 0) {
+      this.onBeforeJump();
       this.session.goToProgress(this.pending);
       this.pending = -1;
     }
@@ -254,7 +312,8 @@ export struct TypographySheet {
       justify: this.settings.align === 'justify',
       fontFamily: '',
       ink: this.theme.ink,
-      sub: this.theme.sub
+      sub: this.theme.sub,
+      accent: ReaderThemes.accent(this.theme)
     }, this.settings.fontFamily, this.settings.customFonts);
     VariantService.init(this.getUIContext().getHostContext() as common.UIAbilityContext);
     this.session.setVariant(VariantService.dictFor(this.settings.variant));
@@ -553,6 +612,7 @@ export struct SearchSheet {
   @Param @Require session: ReaderSession;
   @Param @Require theme: ReaderTheme;
   @Param initial: string = '';
+  @Param onBeforeJump: () => void = () => {};
   @Param onClose: () => void = () => {};
   @Local query: string = '';
   @Local submitted: boolean = false;
@@ -637,6 +697,7 @@ export struct SearchSheet {
             .alignItems(HorizontalAlign.Start)
             .padding({ left: 16, right: 16, top: 10, bottom: 10 })
             .onClick(() => {
+              this.onBeforeJump();
               this.session.goTo(h.chapter, h.start);
               this.onClose();
             })
@@ -668,6 +729,9 @@ export struct MarksSheet {
   @Param @Require session: ReaderSession;
   @Param @Require theme: ReaderTheme;
   @Param bookId: string = '';
+  @Param isPdf: boolean = false;
+  @Param onBeforeJump: () => void = () => {};
+  @Param onJumpPdf: (page: number) => void = () => {};
   @Param onClose: () => void = () => {};
   @Local store: AppStore = AppStore.getInstance();
 
@@ -687,7 +751,7 @@ export struct MarksSheet {
           SymbolGlyph($r('sys.symbol.bookmark'))
             .fontSize(32)
             .fontColor([this.theme.sub])
-          Text('长按正文可以划线，顶栏可以加书签')
+          Text(this.isPdf ? '长按正文可高亮摘录，顶栏可加书签' : '长按正文可以划线，顶栏可以加书签')
             .fontSize(13)
             .fontColor(this.theme.sub)
         }
@@ -705,7 +769,7 @@ export struct MarksSheet {
                   .borderRadius(2)
                   .backgroundColor(a.type === 'bookmark' ? ReaderThemes.accent(this.theme) : ReaderThemes.markSwatch(a.color))
                 Column({ space: 3 }) {
-                  Text(this.session.sectionTitle(a.chapter))
+                  Text(this.isPdf ? `第 ${a.chapter + 1} 页` : this.session.sectionTitle(a.chapter))
                     .fontSize(11)
                     .fontColor(this.theme.sub)
                     .maxLines(1)
@@ -749,7 +813,12 @@ export struct MarksSheet {
               .padding({ left: 16, right: 8, top: 12, bottom: 12 })
               .alignItems(VerticalAlign.Top)
               .onClick(() => {
-                this.session.goTo(a.chapter, a.start);
+                this.onBeforeJump();
+                if (this.isPdf) {
+                  this.onJumpPdf(a.chapter);
+                } else {
+                  this.session.goTo(a.chapter, a.start);
+                }
                 this.onClose();
               })
             }

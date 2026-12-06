@@ -31,6 +31,8 @@ local.properties
 # IDE / OS
 .idea/
 .DS_Store
+.clangd
+.clang-tidy
 
 # 本地截图 / 演示素材，不上传
 docs/screenshots/

@@ -38,6 +38,14 @@ struct ProPage {
     const catalog = await IapService.queryProducts(ctx);
     this.catalog = catalog;
     this.loading = false;
+    if (!this.store.isPro && IapService.isSupported()) {
+      const silentRestore = await IapService.restorePurchases(ctx);
+      if (silentRestore.success) {
+        await this.store.setProActive(true);
+        this.note = silentRestore.message;
+        return;
+      }
+    }
     if (!catalog.available && catalog.error) {
       this.note = catalog.error;
     }
@@ -66,6 +74,8 @@ struct ProPage {
     this.note = res.message;
     if (res.success) {
       await this.store.setProActive(true);
+    } else if (res.alreadyOwned) {
+      await this.restore();
     }
   }
 

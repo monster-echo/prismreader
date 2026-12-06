@@ -4,7 +4,7 @@ import { util } from '@kit.ArkTS';
 import { image } from '@kit.ImageKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { Block, SectionContent, TextBlock, TocEntry, flattenBlocks } from './Blocks';
-import { BookInfo, SectionRef, TextBookSource } from './BookSource';
+import { BookInfo, ResolvedLink, SectionRef, TextBookSource } from './BookSource';
 import { htmlToBlocks, resolveAnchors } from './HtmlToBlocks';
 import { ImageSizer } from '../reader/Typesetter';
 import {
@@ -14,6 +14,7 @@ import {
   isReadableSpineItem,
   matchTocToSpine,
   parseContainerXml,
+  parseLinkHref,
   parseNcxToc,
   parseNavToc,
   parseOpf,
@@ -285,6 +286,30 @@ export class EpubBook implements TextBookSource, ImageSizer {
 
   imagePath(src: string): string {
     return `${this.rootDir}/${src}`;
+  }
+
+  resolveLink(fromChapter: number, href: string): ResolvedLink | null {
+    const baseItem = this.spine[fromChapter];
+    const baseDir = baseItem ? EpubBook.dirOf(baseItem.href) : '';
+    const parsed = parseLinkHref(baseDir, href);
+    if (parsed.external) {
+      return { chapter: -1, fragment: '', externalUrl: parsed.url };
+    }
+    if (!parsed.path) {
+      return parsed.fragment ? { chapter: fromChapter, fragment: parsed.fragment, externalUrl: '' } : null;
+    }
+    for (let i = 0; i < this.spine.length; i++) {
+      if (this.spine[i].href === parsed.path) {
+        return { chapter: i, fragment: parsed.fragment, externalUrl: '' };
+      }
+    }
+    const lower = parsed.path.toLowerCase();
+    for (let i = 0; i < this.spine.length; i++) {
+      if (this.spine[i].href.toLowerCase() === lower) {
+        return { chapter: i, fragment: parsed.fragment, externalUrl: '' };
+      }
+    }
+    return null;
   }
 
   private static dirOf(href: string): string {

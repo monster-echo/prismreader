@@ -85,6 +85,10 @@
       "value": "#F05252"
     },
     {
+      "name": "danger_solid",
+      "value": "#C81E1E"
+    },
+    {
       "name": "fill_subtle",
       "value": "#16FFFFFF"
     },

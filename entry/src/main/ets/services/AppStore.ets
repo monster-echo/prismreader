@@ -23,6 +23,7 @@ import { ReadingCard } from './ReadingCard';
 import { ReadStatRow, ReaderDatabase } from './ReaderDatabase';
 import { IapService } from './IapService';
 import { LocalAccess } from './LocalAccess';
+import { WebDavSync } from './WebDavSync';
 import { ProLicense } from './ProLicense';
 import { BookImporter, ImportSink } from './BookImporter';
 
@@ -59,6 +60,8 @@ export class AppStore implements ImportSink {
   private progressTimer: number = -1;
   private dirtyStats: Map<string, number> = new Map();
   private statsTimer: number = -1;
+  private pdfZooms: Map<string, number> = new Map();
+  private pdfZoomTimer: number = -1;
   /** 第一次窗口尺寸：直接用断点，不做滞回（否则 1440vp 的平板会停在 sm）。 */
   private layoutReady: boolean = false;
 
@@ -102,6 +105,7 @@ export class AppStore implements ImportSink {
     this.proActive = ProLicense.isPro();
     await this.db.init(context);
     this.settings = ReaderSettings.fromJson(await this.db.getSetting('settings'));
+    this.loadPdfZooms(await this.db.getSetting('pdf_zooms'));
     this.readStats = (await this.db.listReadStats()).map((row: ReadStatRow): ReadStatDay => {
       const d: ReadStatDay = { day: row.day, ms: row.ms };
       return d;
@@ -109,6 +113,12 @@ export class AppStore implements ImportSink {
     // 隐私声明由平台隐私托管在应用启动前完成，这里直接加载书架。
     await this.bootstrap();
     this.initialized = true;
+    const dav = WebDavSync.getInstance();
+    dav.ensureLoaded(this.db).then((): void => {
+      if (dav.config.enabled && dav.config.autoSync && dav.config.url) {
+        dav.syncNow(this, true).catch((): void => {});
+      }
+    }).catch((): void => {});
   }
 
   private async bootstrap(): Promise<void> {
@@ -278,6 +288,31 @@ export class AppStore implements ImportSink {
     await this.db.upsertBook(next);
   }
 
+  async markBooksFinished(ids: string[], finished: boolean): Promise<void> {
+    for (let i = 0; i < ids.length; i++) {
+      await this.markFinished(ids[i], finished);
+    }
+  }
+
+  async addBooksToGroup(ids: string[], groupIds: string[]): Promise<void> {
+    if (groupIds.length === 0) return;
+    for (let i = 0; i < ids.length; i++) {
+      const b = this.findBook(ids[i]);
+      if (!b) continue;
+      const merged = b.groupIds.slice();
+      for (let g = 0; g < groupIds.length; g++) {
+        if (merged.indexOf(groupIds[g]) < 0) merged.push(groupIds[g]);
+      }
+      await this.setBookGroups(b.id, merged);
+    }
+  }
+
+  async removeBooks(ids: string[], deleteCopy: boolean = true): Promise<void> {
+    for (let i = 0; i < ids.length; i++) {
+      await this.removeBook(ids[i], deleteCopy);
+    }
+  }
+
   async addGroup(name: string): Promise<ShelfGroup> {
     const now = Date.now();
     const group: ShelfGroup = { id: `g_${now}`, name: name.trim(), createdAt: now };
@@ -403,6 +438,44 @@ export class AppStore implements ImportSink {
       }
     }
     await this.db.deleteAnnotation(id);
+  }
+
+  private loadPdfZooms(raw: string): void {
+    this.pdfZooms.clear();
+    if (!raw) return;
+    try {
+      const obj = JSON.parse(raw) as Record<string, number>;
+      const keys = Object.keys(obj);
+      for (let i = 0; i < keys.length; i++) {
+        const v = obj[keys[i]];
+        if (typeof v === 'number' && v >= 0.1 && v <= 10) {
+          this.pdfZooms.set(keys[i], v);
+        }
+      }
+    } catch (_e) {
+      // ignore
+    }
+  }
+
+  getPdfZoom(bookId: string): number {
+    if (!bookId) return 0;
+    return this.pdfZooms.get(bookId) || 0;
+  }
+
+  setPdfZoom(bookId: string, zoom: number): void {
+    if (!bookId || zoom < 0.1 || zoom > 10) return;
+    const rounded = Math.round(zoom * 100) / 100;
+    if (this.pdfZooms.get(bookId) === rounded) return;
+    this.pdfZooms.set(bookId, rounded);
+    if (this.pdfZoomTimer >= 0) clearTimeout(this.pdfZoomTimer);
+    this.pdfZoomTimer = setTimeout((): void => {
+      this.pdfZoomTimer = -1;
+      const obj: Record<string, number> = {};
+      this.pdfZooms.forEach((v: number, k: string): void => {
+        obj[k] = v;
+      });
+      this.db.setSetting('pdf_zooms', JSON.stringify(obj)).catch((): void => {});
+    }, 600);
   }
 
   // ------------------------------------------------------------------ 阅读时长

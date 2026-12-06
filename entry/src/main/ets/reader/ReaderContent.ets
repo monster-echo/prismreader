@@ -9,10 +9,10 @@ import { vibrator } from '@kit.SensorServiceKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { AnnotationColor, AnnotationRecord, cloneAnnotation } from '../book/Model';
 import { hexToRgb } from '../book/ColorUtil';
-import { sentenceRange } from '../book/Blocks';
+import { ImageBlock, sentenceRange } from '../book/Blocks';
 import { ReaderSettings, ReaderTheme } from '../common/Types';
 import { AppStore } from '../services/AppStore';
-import { PageRef, ReaderSession } from './ReaderSession';
+import { LinkInspectResult, PageRef, ReaderSession } from './ReaderSession';
 import { ReaderThemes } from './ReaderThemes';
 import { ChapterLayout, LaidBlock } from './Typesetter';
 import { LaidLine } from '../book/Paginator';
@@ -140,6 +140,15 @@ export struct ReaderContent {
   @Param onToast: (msg: string) => void = () => {};
   /** 视口尺寸就绪 / 变化：会话需要（重新）排版 */
   @Param onViewport: (first: boolean) => void = () => {};
+  /** 内部超链接跳转前通知外层记录“返回之前位置” */
+  @Param onBeforeJump: () => void = () => {};
+  /** 划词查词回调（词典 / 释义卡片） */
+  @Param onLookupWord: (word: string) => void = () => {};
+  /** 自动阅读状态与步进控制 */
+  @Param autoReading: boolean = false;
+  @Param autoReadSec: number = 8;
+  @Param onAutoNext: () => void = () => {};
+  @Param onStopAuto: () => void = () => {};
 
   @Local store: AppStore = AppStore.getInstance();
   @Local cur: image.PixelMap | null = null;
@@ -186,6 +195,22 @@ export struct ReaderContent {
   @Local flipBackAngle: number = 0;
   @Local flipFromLeft: image.PixelMap | null = null;
   @Local flipUnderLeft: image.PixelMap | null = null;
+  // 插图放大灯箱 & 脚注浮层
+  @Local lightboxOpen: boolean = false;
+  @Local lightboxPath: string = '';
+  @Local lightboxAlt: string = '';
+  @Local lightboxZoom: number = 1;
+  @Local lightboxPanX: number = 0;
+  @Local lightboxPanY: number = 0;
+  @Local footnote: LinkInspectResult | null = null;
+
+  private lightboxBaseZoom: number = 1;
+  private lightboxBaseX: number = 0;
+  private lightboxBaseY: number = 0;
+  private scrollScroller: Scroller = new Scroller();
+  private scrollFromUser: boolean = false;
+  private autoTimer: number = -1;
+  private autoScrollAccum: number = 0;
 
   private overlayCtx: CanvasRenderingContext2D = new CanvasRenderingContext2D(new RenderingContextSettings(true));
   private density: number = 1;
@@ -220,12 +245,66 @@ export struct ReaderContent {
 
   aboutToDisappear(): void {
     this.clearLongPress();
+    this.stopAutoTimer();
     if (this.settleTimer >= 0) {
       clearTimeout(this.settleTimer);
       this.settleTimer = -1;
     }
     this.stopGpuSync();
     prismNative.releasePageCurl();
+  }
+
+  private stopAutoTimer(): void {
+    if (this.autoTimer >= 0) {
+      clearInterval(this.autoTimer);
+      this.autoTimer = -1;
+    }
+  }
+
+  @Monitor('autoReading', 'autoReadSec', 'settings.pageMode')
+  onAutoReadChanged(): void {
+    this.stopAutoTimer();
+    this.autoScrollAccum = 0;
+    if (!this.autoReading) return;
+    if (this.mode() === 'scroll') {
+      this.autoTimer = setInterval((): void => {
+        if (!this.autoReading || this.barsVisible || this.selActive || this.lightboxOpen || this.footnote) return;
+        // 换算每秒滑动像素：8s ≈ 每秒滑 1/8 屏，越快秒数越小速度越快
+        const h = Math.max(240, this.pageH());
+        const vpPerSec = h / Math.max(3, this.autoReadSec);
+        this.autoScrollAccum += vpPerSec * 0.04;
+        if (this.autoScrollAccum >= 1) {
+          const step = Math.floor(this.autoScrollAccum);
+          this.autoScrollAccum -= step;
+          try {
+            const before = this.scrollScroller.currentOffset();
+            this.scrollScroller.scrollBy(0, step);
+            setTimeout((): void => {
+              if (!this.autoReading || this.mode() !== 'scroll') return;
+              try {
+                const after = this.scrollScroller.currentOffset();
+                if (before && after && after.yOffset <= before.yOffset + 0.1 && this.session.chapterIndex + 1 < this.session.chapterCount) {
+                  this.session.goTo(this.session.chapterIndex + 1, 0).catch((): void => {});
+                } else if (before && after && after.yOffset <= before.yOffset + 0.1 && this.session.chapterIndex + 1 >= this.session.chapterCount) {
+                  this.onStopAuto();
+                  this.onToast('已经是最后一页了');
+                }
+              } catch (_e) {
+                // ignore
+              }
+            }, 30);
+          } catch (_e) {
+            // ignore
+          }
+        }
+      }, 40);
+    } else {
+      const ms = Math.max(3, Math.min(30, this.autoReadSec)) * 1000;
+      this.autoTimer = setInterval((): void => {
+        if (!this.autoReading || this.barsVisible || this.selActive || this.lightboxOpen || this.footnote) return;
+        this.turnBy(1, 0.35).catch((): void => {});
+      }, ms);
+    }
   }
 
   private stopGpuSync(): void {
@@ -350,6 +429,18 @@ export struct ReaderContent {
       this.cur = null;
       this.right = null;
       this.scrollSource.setCount(s.pageCount);
+      if (this.scrollFromUser) {
+        this.scrollFromUser = false;
+      } else {
+        const targetPage = s.pageIndex;
+        setTimeout((): void => {
+          try {
+            this.scrollScroller.scrollToIndex(targetPage, false, ScrollAlign.START);
+          } catch (_e) {
+            // ignore
+          }
+        }, 20);
+      }
       return;
     }
     this.cur = s.bitmap({ chapter: s.chapterIndex, page: s.pageIndex }, 'left');
@@ -701,9 +792,13 @@ export struct ReaderContent {
     }
   }
 
-  /** 轻点：左 1/3 上一页、右 1/3 下一页、中间呼出 / 收起工具栏。 */
+  /** 轻点：先判插图 / 脚注与链接 / 已有划线，否则左 1/3 上一页、右 1/3 下一页、中间呼出 / 收起工具栏。 */
   private onTap(xVp: number, yVp: number): void {
-    if (this.noteEditing) return;
+    if (this.noteEditing || this.lightboxOpen) return;
+    if (this.footnote) {
+      this.footnote = null;
+      return;
+    }
     if (this.selActive) {
       this.selActive = false;
       this.selRects = [];
@@ -721,7 +816,6 @@ export struct ReaderContent {
       this.onToggleBars();
       return;
     }
-    // 点在已有划线上：弹出编辑
     const s = this.session;
     const yPx = (yVp - this.topPadVp) * this.density - this.marginVPx();
     if (this.ready && yPx >= 0 && yPx <= this.pageH() * this.density) {
@@ -732,12 +826,33 @@ export struct ReaderContent {
         localX = localX - this.pageW();
       }
       const ref: PageRef = { chapter: s.chapterIndex, page: page };
-      const offset = s.hitTest(localX * this.density, yPx, ref);
+      const xPx = localX * this.density;
+      // 1) 命中插图：全屏灯箱预览
+      const img: ImageBlock | null = s.imageAt(xPx, yPx, ref);
+      if (img) {
+        const path = s.imageFilePath(img.src);
+        if (path) {
+          this.lightboxPath = path.indexOf('file://') === 0 ? path : `file://${path}`;
+          this.lightboxAlt = img.alt || '';
+          this.lightboxZoom = 1;
+          this.lightboxPanX = 0;
+          this.lightboxPanY = 0;
+          this.lightboxOpen = true;
+          return;
+        }
+      }
+      // 2) 命中已有划线 / 超链接
+      const offset = s.hitTest(xPx, yPx, ref);
       if (offset >= 0) {
         const hit = s.annotationAt(offset, s.chapterIndex);
         if (hit) {
           this.editing = cloneAnnotation(hit);
           this.noteDraft = hit.noteText;
+          return;
+        }
+        const run = s.runAt(offset, s.chapterIndex);
+        if (run && run.link) {
+          this.handleLinkTap(run.link, run.script === 'sup');
           return;
         }
       }
@@ -749,6 +864,49 @@ export struct ReaderContent {
     } else {
       this.onToggleBars();
     }
+  }
+
+  private handleLinkTap(href: string, fromSup: boolean): void {
+    const s = this.session;
+    const fromChapter = s.chapterIndex;
+    s.inspectLink(fromChapter, href, fromSup).then((res: LinkInspectResult | null): void => {
+      if (!res) {
+        this.onToast('无法打开这个链接');
+        return;
+      }
+      if (res.kind === 'external') {
+        this.getUIContext().getPromptAction().showDialog({
+          title: '打开外部链接',
+          message: res.url,
+          buttons: [
+            { text: '在浏览器打开', color: Colors.blue },
+            { text: '复制链接', color: Colors.slate600 },
+            { text: '取消', color: Colors.slate400 }
+          ]
+        }).then((choice): void => {
+          if (choice.index === 0) {
+            const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+            ctx.openLink(res.url).catch((): void => {
+              this.onToast('无法调起浏览器');
+            });
+          } else if (choice.index === 1) {
+            const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, res.url);
+            pasteboard.getSystemPasteboard().setData(data).then((): void => {
+              this.onToast('链接已复制');
+            }).catch((): void => {});
+          }
+        }).catch((): void => {});
+        return;
+      }
+      if (res.kind === 'footnote') {
+        this.footnote = res;
+        return;
+      }
+      this.onBeforeJump();
+      s.goTo(res.chapter, res.offset).catch((): void => {});
+    }).catch((): void => {
+      this.onToast('无法解析链接目标');
+    });
   }
 
   // ------------------------------------------------------------------ 选区
@@ -974,6 +1132,14 @@ export struct ReaderContent {
     this.selRects = [];
     this.editing = null;
     if (query) this.onSearch(query);
+  }
+
+  private lookupSelection(): void {
+    const word = (this.selectedText() || '').trim();
+    this.selActive = false;
+    this.selRects = [];
+    this.editing = null;
+    if (word) this.onLookupWord(word);
   }
 
   // ------------------------------------------------------------------ 渲染
@@ -1707,7 +1873,7 @@ export struct ReaderContent {
 
   @Builder
   scrollArea() {
-    List() {
+    List({ scroller: this.scrollScroller }) {
       LazyForEach(this.scrollSource, (idx: number) => {
         ListItem() {
           if (this.ready) {
@@ -1722,16 +1888,16 @@ export struct ReaderContent {
     }
     .width(this.pageW())
     .height(this.pageH())
-    .margin({ left: this.pageLeft() })
     .cachedCount(2)
     .scrollBar(BarState.Off)
     .edgeEffect(EdgeEffect.Spring)
     .onScrollIndex((first: number) => {
       if (this.ready && first !== this.session.pageIndex) {
+        this.scrollFromUser = true;
         this.session.setPage(first);
       }
     })
-    .margin({ top: this.topPadVp })
+    .margin({ top: this.topPadVp, left: this.pageLeft() })
   }
 
   build() {
@@ -1767,6 +1933,16 @@ export struct ReaderContent {
         this.selectionToolbar()
       }
 
+      // 脚注浮层卡片
+      if (this.footnote) {
+        this.footnotePopover()
+      }
+
+      // 全屏插图灯箱
+      if (this.lightboxOpen) {
+        this.imageLightbox()
+      }
+
       // 批注编辑
       if (this.noteEditing && this.editing) {
         Column() {
@@ -1788,6 +1964,160 @@ export struct ReaderContent {
   }
 
   @Builder
+  footnotePopover() {
+    Column() {
+      Column({ space: 10 }) {
+        Row() {
+          Text(this.footnote ? this.footnote.title : '注释')
+            .fontSize(14)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.theme().ink)
+          Blank()
+          Text('关闭')
+            .fontSize(13)
+            .fontColor(this.theme().sub)
+            .padding({ left: 8, top: 4, bottom: 4 })
+            .onClick((): void => {
+              this.footnote = null;
+            })
+        }
+        .width('100%')
+
+        Scroll() {
+          Text(this.footnote ? this.footnote.body : '')
+            .fontSize(14)
+            .lineHeight(22)
+            .fontColor(this.theme().ink)
+            .width('100%')
+        }
+        .constraintSize({ maxHeight: 200 })
+        .scrollBar(BarState.Off)
+
+        Row({ space: 12 }) {
+          Blank()
+          Text('跳到正文出处 ›')
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(ReaderThemes.accent(this.theme()))
+            .padding({ top: 4, bottom: 2 })
+            .onClick((): void => {
+              const target = this.footnote;
+              this.footnote = null;
+              if (target && target.chapter >= 0) {
+                this.onBeforeJump();
+                this.session.goTo(target.chapter, target.offset).catch((): void => {});
+              }
+            })
+        }
+        .width('100%')
+      }
+      .width('88%')
+      .constraintSize({ maxWidth: 480 })
+      .padding(16)
+      .borderRadius(14)
+      .backgroundColor(this.theme().bar)
+      .border({ width: 0.8, color: this.theme().line })
+      .shadow({ radius: 20, color: Colors.scrim33, offsetY: 6 })
+      .onClick((): void => {})
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor(Colors.scrim20)
+    .zIndex(18)
+    .onTouch((e: TouchEvent): void => {
+      e.stopPropagation();
+    })
+    .onClick((): void => {
+      this.footnote = null;
+    })
+  }
+
+  @Builder
+  imageLightbox() {
+    Stack({ alignContent: Alignment.TopEnd }) {
+      Column() {
+        Image(this.lightboxPath)
+          .width('100%')
+          .height('100%')
+          .objectFit(ImageFit.Contain)
+          .scale({ x: this.lightboxZoom, y: this.lightboxZoom, centerX: '50%', centerY: '50%' })
+          .translate({ x: this.lightboxPanX, y: this.lightboxPanY })
+      }
+      .width('100%')
+      .height('100%')
+      .justifyContent(FlexAlign.Center)
+      .gesture(
+        GestureGroup(GestureMode.Exclusive,
+          TapGesture({ count: 2 }).onAction((): void => {
+            this.getUIContext().animateTo({ duration: 180, curve: Curve.EaseOut }, (): void => {
+              if (this.lightboxZoom > 1.2) {
+                this.lightboxZoom = 1;
+                this.lightboxPanX = 0;
+                this.lightboxPanY = 0;
+              } else {
+                this.lightboxZoom = 2.4;
+              }
+            });
+          }),
+          TapGesture({ count: 1 }).onAction((): void => {
+            this.lightboxOpen = false;
+          }),
+          PinchGesture({ fingers: 2 })
+            .onActionStart((): void => {
+              this.lightboxBaseZoom = this.lightboxZoom;
+            })
+            .onActionUpdate((e: GestureEvent): void => {
+              this.lightboxZoom = Math.min(4.5, Math.max(0.8, this.lightboxBaseZoom * e.scale));
+              if (this.lightboxZoom <= 1.02) {
+                this.lightboxPanX = 0;
+                this.lightboxPanY = 0;
+              }
+            }),
+          PanGesture({ fingers: 1, distance: 4, direction: this.lightboxZoom > 1.05 ? PanDirection.All : PanDirection.None })
+            .onActionStart((): void => {
+              this.lightboxBaseX = this.lightboxPanX;
+              this.lightboxBaseY = this.lightboxPanY;
+            })
+            .onActionUpdate((e: GestureEvent): void => {
+              this.lightboxPanX = this.lightboxBaseX + e.offsetX;
+              this.lightboxPanY = this.lightboxBaseY + e.offsetY;
+            })
+        )
+      )
+
+      if (this.lightboxAlt) {
+        Text(this.lightboxAlt)
+          .fontSize(12)
+          .fontColor(Color.White)
+          .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+          .borderRadius(12)
+          .backgroundColor(Colors.scrim40)
+          .position({ x: 16, y: this.topPadVp + 12 })
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+
+      SymbolGlyph($r('sys.symbol.xmark_circle_fill'))
+        .fontSize(30)
+        .fontColor([Color.White])
+        .padding(12)
+        .margin({ top: this.topPadVp + 4, right: 8 })
+        .onClick((): void => {
+          this.lightboxOpen = false;
+        })
+        .accessibilityText('关闭大图')
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(Colors.nightPaper)
+    .zIndex(25)
+    .onTouch((e: TouchEvent): void => {
+      e.stopPropagation();
+    })
+  }
+
+  @Builder
   selectionToolbar() {
     Row({ space: 2 }) {
       this.colorDot('yellow')
@@ -1796,6 +2126,7 @@ export struct ReaderContent {
       this.colorDot('pink')
       Divider().vertical(true).height(18).color(this.theme().line).margin({ left: 4, right: 4 })
       this.toolLabel(this.editing && this.editing.noteText ? '改批注' : '批注', (): void => this.startNote())
+      this.toolLabel('查词', (): void => this.lookupSelection())
       this.toolLabel('复制', (): void => this.copyText())
       this.toolLabel('搜索', (): void => this.searchSelection())
       if (this.editing) {
@@ -1811,7 +2142,7 @@ export struct ReaderContent {
     .border({ width: 0.8, color: this.theme().line })
     .shadow({ radius: 16, color: Colors.scrim20, offsetY: 4 })
     .position({
-      x: Math.max(12, Math.min(this.viewW - 342, this.viewW / 2 - 171)),
+      x: Math.max(12, Math.min(this.viewW - 384, this.viewW / 2 - 192)),
       y: this.selActive
         ? (this.selAbove ? Math.max(this.topPadVp + 4, this.handleA.y + this.topPadVp - 84) : this.handleB.y + this.topPadVp + 38)
         : this.topPadVp + 8
